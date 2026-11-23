@@ -936,9 +936,9 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "cloudini"
-version = "0.3.2"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115564634aa75ccf8d128d319e9434fc6e437fa7000b98f87105cb7bc3164a7a"
+checksum = "1132a3733d6dd0226fbbb2d1e2df947989131dfc9c3d7e52df0d2fcca446b76f"
 dependencies = [
  "lz4_flex 0.13.1",
  "rkyv",
