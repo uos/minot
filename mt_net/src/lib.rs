@@ -1,7 +1,7 @@
 pub use ros2_interfaces_jazzy_rkyv::nav_msgs::msg::Odometry;
 pub use ros2_interfaces_jazzy_rkyv::rosgraph_msgs::msg::Clock;
 pub use ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::{
-    CameraInfo, CompressedImage, Image, Imu, PointCloud2,
+    CameraInfo, CompressedImage, Image, Imu, LaserScan, PointCloud2,
 };
 pub use ros2_interfaces_jazzy_rkyv::tf2_msgs::msg::TFMessage;
 use serde::{Deserialize, Serialize};
@@ -170,6 +170,7 @@ pub enum SensorTypeMapped {
     Image(Image),
     CompressedImage(CompressedImage),
     CameraInfo(CameraInfo),
+    LaserScan(LaserScan),
 }
 
 #[derive(Clone, Debug, rkyv::Serialize, rkyv::Deserialize, rkyv::Archive)]

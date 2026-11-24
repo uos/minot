@@ -145,6 +145,7 @@ pub async fn run_dyn_wind(
     let mut image_publishers = HashMap::new();
     let mut compressed_image_publishers = HashMap::new();
     let mut camera_info_publishers = HashMap::new();
+    let mut laser_scan_publishers = HashMap::new();
     let mut cloud_publishers = HashMap::new();
     let mut imu_publishers = HashMap::new();
     let mut odom_publishers = HashMap::new();
@@ -209,6 +210,18 @@ pub async fn run_dyn_wind(
                         .get(&topic_parse)
                         .expect("Publisher exists")
                         .async_publish(mt_bagread::camera::camera_info_to_serde(msg))
+                        .await?;
+                }
+                mt_net::SensorTypeMapped::LaserScan(msg) => {
+                    if !laser_scan_publishers.contains_key(&topic_parse) {
+                        let publisher = node.create_publisher::<ros2_interfaces_jazzy_serde::sensor_msgs::msg::LaserScan>(
+                            &node.create_topic(&wanted_topic, pub_type, &qos)?, None)?;
+                        laser_scan_publishers.insert(topic_parse.clone(), publisher);
+                    }
+                    laser_scan_publishers
+                        .get(&topic_parse)
+                        .expect("Publisher exists")
+                        .async_publish(mt_bagread::laser_scan::laser_scan_to_serde(msg))
                         .await?;
                 }
                 mt_net::SensorTypeMapped::Lidar(cloud_msg) => {

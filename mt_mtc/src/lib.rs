@@ -127,6 +127,7 @@ pub enum SensorType {
     Image,
     CompressedImage,
     CameraInfo,
+    LaserScan,
 }
 
 impl FromStr for SensorType {
@@ -141,6 +142,7 @@ impl FromStr for SensorType {
             "image" => Self::Image,
             "imagecompressed" | "compressedimage" | "compressed_image" => Self::CompressedImage,
             "camerainfo" | "camera_info" => Self::CameraInfo,
+            "laserscan" | "laser_scan" => Self::LaserScan,
             "mixed" => Self::Mixed,
             _ => Self::Any,
         })
@@ -153,6 +155,7 @@ pub const ODOM_ROS2_TYPE: &str = "nav_msgs/msg/Odometry";
 pub const IMAGE_ROS2_TYPE: &str = "sensor_msgs/msg/Image";
 pub const COMPRESSED_IMAGE_ROS2_TYPE: &str = "sensor_msgs/msg/CompressedImage";
 pub const CAMERA_INFO_ROS2_TYPE: &str = "sensor_msgs/msg/CameraInfo";
+pub const LASER_SCAN_ROS2_TYPE: &str = "sensor_msgs/msg/LaserScan";
 pub const TF_ROS2_TYPE: &str = "tf2_msgs/msg/TFMessage";
 
 impl SensorType {
@@ -169,6 +172,7 @@ impl SensorType {
                         | IMAGE_ROS2_TYPE
                         | COMPRESSED_IMAGE_ROS2_TYPE
                         | CAMERA_INFO_ROS2_TYPE
+                        | LASER_SCAN_ROS2_TYPE
                         | TF_ROS2_TYPE
                 )
             }
@@ -178,6 +182,7 @@ impl SensorType {
             SensorType::Image => query == IMAGE_ROS2_TYPE,
             SensorType::CompressedImage => query == COMPRESSED_IMAGE_ROS2_TYPE,
             SensorType::CameraInfo => query == CAMERA_INFO_ROS2_TYPE,
+            SensorType::LaserScan => query == LASER_SCAN_ROS2_TYPE,
         }
     }
 }
@@ -2832,6 +2837,18 @@ mod tests {
             assert!(!sensor.is(IMU_ROS2_TYPE));
             assert!(SensorType::Mixed.is(ros_type));
         }
+    }
+
+    #[test]
+    fn laser_scan_selectors() {
+        for name in ["LaserScan", "laser_scan"] {
+            assert_eq!(SensorType::from_str(name).unwrap(), SensorType::LaserScan);
+        }
+        // A bare `scan` keeps meaning any type, as before.
+        assert_eq!(SensorType::from_str("scan").unwrap(), SensorType::Any);
+        assert!(SensorType::LaserScan.is(LASER_SCAN_ROS2_TYPE));
+        assert!(!SensorType::LaserScan.is(POINTCLOUD_ROS2_TYPE));
+        assert!(SensorType::Mixed.is(LASER_SCAN_ROS2_TYPE));
     }
 
     #[test]

@@ -68,6 +68,7 @@ pub async fn run_dyn_wind(
     let mut image_publishers = HashMap::new();
     let mut compressed_image_publishers = HashMap::new();
     let mut camera_info_publishers = HashMap::new();
+    let mut laser_scan_publishers = HashMap::new();
     let mut cloud_publishers = HashMap::new();
     let mut imu_publishers = HashMap::new();
     let mut odom_publishers = HashMap::new();
@@ -169,6 +170,38 @@ pub async fn run_dyn_wind(
                         },
                     };
                     camera_info_publishers
+                        .get(&data.topic)
+                        .expect("Publisher exists")
+                        .publish(&msg)
+                        .await?;
+                }
+                mt_net::SensorTypeMapped::LaserScan(msg) => {
+                    if !laser_scan_publishers.contains_key(&data.topic) {
+                        let publisher = nh
+                            .advertise::<sensor_msgs::LaserScan>(&data.topic, 10, false)
+                            .await?;
+                        laser_scan_publishers.insert(data.topic.clone(), publisher);
+                    }
+                    let msg = sensor_msgs::LaserScan {
+                        header: std_msgs::Header {
+                            seq: 0,
+                            stamp: Time {
+                                secs: msg.header.stamp.sec,
+                                nsecs: i32::try_from(msg.header.stamp.nanosec)?,
+                            },
+                            frame_id: msg.header.frame_id,
+                        },
+                        angle_min: msg.angle_min,
+                        angle_max: msg.angle_max,
+                        angle_increment: msg.angle_increment,
+                        time_increment: msg.time_increment,
+                        scan_time: msg.scan_time,
+                        range_min: msg.range_min,
+                        range_max: msg.range_max,
+                        ranges: msg.ranges,
+                        intensities: msg.intensities,
+                    };
+                    laser_scan_publishers
                         .get(&data.topic)
                         .expect("Publisher exists")
                         .publish(&msg)

@@ -290,6 +290,7 @@ pub async fn run_dyn_wind(
     let mut image_publishers = HashMap::new();
     let mut compressed_image_publishers = HashMap::new();
     let mut camera_info_publishers = HashMap::new();
+    let mut laser_scan_publishers = HashMap::new();
     let mut cloud_publishers: HashMap<(String, String), HirozPub<PointCloud2>> = HashMap::new();
     let mut imu_publishers: HashMap<(String, String), HirozPub<Imu>> = HashMap::new();
     let mut odom_publishers: HashMap<(String, String), HirozPub<Odometry>> = HashMap::new();
@@ -377,6 +378,25 @@ pub async fn run_dyn_wind(
                         .get(&publisher_key)
                         .expect("Publisher exists")
                         .async_publish(&camera_info_msg(msg))
+                        .await
+                        .map_err(|e| anyhow!("{e}"))?;
+                }
+                mt_net::SensorTypeMapped::LaserScan(msg) => {
+                    if !laser_scan_publishers.contains_key(&publisher_key) {
+                        let mut builder =
+                            node.create_pub::<hiroz_msgs::sensor_msgs::LaserScan>(&data.topic);
+                        if let Some(qos) = qos {
+                            builder = builder.with_qos(qos);
+                        }
+                        laser_scan_publishers.insert(
+                            publisher_key.clone(),
+                            builder.build().map_err(|e| anyhow!("{e}"))?,
+                        );
+                    }
+                    laser_scan_publishers
+                        .get(&publisher_key)
+                        .expect("Publisher exists")
+                        .async_publish(&laser_scan_msg(msg))
                         .await
                         .map_err(|e| anyhow!("{e}"))?;
                 }
@@ -683,6 +703,21 @@ fn compressed_image_msg(msg: mt_net::CompressedImage) -> hiroz_msgs::sensor_msgs
         header: header_msg(msg.header),
         format: msg.format,
         data: msg.data.into(),
+    }
+}
+
+fn laser_scan_msg(msg: mt_net::LaserScan) -> hiroz_msgs::sensor_msgs::LaserScan {
+    hiroz_msgs::sensor_msgs::LaserScan {
+        header: header_msg(msg.header),
+        angle_min: msg.angle_min,
+        angle_max: msg.angle_max,
+        angle_increment: msg.angle_increment,
+        time_increment: msg.time_increment,
+        scan_time: msg.scan_time,
+        range_min: msg.range_min,
+        range_max: msg.range_max,
+        ranges: msg.ranges,
+        intensities: msg.intensities,
     }
 }
 

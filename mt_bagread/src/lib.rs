@@ -28,6 +28,7 @@ use serde::{Deserializer, de};
 use std::fmt;
 
 pub mod camera;
+pub mod laser_scan;
 pub mod qos;
 pub use mt_net::Qos::*;
 
@@ -392,6 +393,13 @@ fn deserialize_message(
                 dec,
             )))
         }
+        SensorType::LaserScan => {
+            let dec: ros2_interfaces_jazzy_serde::sensor_msgs::msg::LaserScan =
+                cdr::deserialize(data).map_err(|e| anyhow!("Error decoding CDR: {e}"))?;
+            Ok(SensorTypeMapped::LaserScan(laser_scan::laser_scan_to_rkyv(
+                dec,
+            )))
+        }
         SensorType::Lidar => {
             let dec: ros2_interfaces_jazzy_serde::sensor_msgs::msg::PointCloud2 =
                 cdr::deserialize(data).map_err(|e| anyhow!("Error decoding CDR: {e}"))?;
@@ -411,6 +419,9 @@ fn deserialize_message(
             }
             mt_mtc::CAMERA_INFO_ROS2_TYPE => {
                 deserialize_message(data, SensorType::CameraInfo, topic_type)
+            }
+            mt_mtc::LASER_SCAN_ROS2_TYPE => {
+                deserialize_message(data, SensorType::LaserScan, topic_type)
             }
             POINTCLOUD_ROS2_TYPE => {
                 let dec: ros2_interfaces_jazzy_serde::sensor_msgs::msg::PointCloud2 =

@@ -113,6 +113,7 @@ pub async fn run_dyn_wind(
     let mut image_publishers = HashMap::new();
     let mut compressed_image_publishers = HashMap::new();
     let mut camera_info_publishers = HashMap::new();
+    let mut laser_scan_publishers = HashMap::new();
     let mut cloud_publishers = HashMap::new();
     let mut odom_publishers = HashMap::new();
     let mut imu_publishers = HashMap::new();
@@ -175,6 +176,24 @@ pub async fn run_dyn_wind(
                         .expect("Publisher exists")
                         .publish(&msg)
                         .await?;
+                }
+                SensorTypeMapped::LaserScan(scan_msg) => {
+                    if !laser_scan_publishers.contains_key(&data.topic) {
+                        let qos = if matches!(&data.qos, Some(mt_net::Qos::Custom(profile)) if profile.durability == "transient_local")
+                        {
+                            Qos::Reliable.transient_local()
+                        } else {
+                            Qos::Reliable
+                        };
+                        let publisher = publisher(&node, coord_mode, &data.topic, qos).await?;
+                        laser_scan_publishers.insert(data.topic.clone(), publisher);
+                    }
+                    laser_scan_publishers
+                        .get(&data.topic)
+                        .expect("Publisher exists")
+                        .publish(&scan_msg)
+                        .await?;
+                    debug!("published laser scan");
                 }
                 SensorTypeMapped::Lidar(cloud_msg) => {
                     let mut existing_pubber = cloud_publishers.get(&data.topic);

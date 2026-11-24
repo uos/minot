@@ -290,6 +290,30 @@ pub async fn run_dyn_wind(
                         .context("Error encoding camera CDR")?;
                     pubber.publish_raw(&raw)?;
                 }
+                mt_net::SensorTypeMapped::LaserScan(msg) => {
+                    let native_t = r2r::sensor_msgs::msg::LaserScan {
+                        header: Header {
+                            stamp: Time {
+                                sec: msg.header.stamp.sec,
+                                nanosec: msg.header.stamp.nanosec,
+                            },
+                            frame_id: msg.header.frame_id,
+                        },
+                        angle_min: msg.angle_min,
+                        angle_max: msg.angle_max,
+                        angle_increment: msg.angle_increment,
+                        time_increment: msg.time_increment,
+                        scan_time: msg.scan_time,
+                        range_min: msg.range_min,
+                        range_max: msg.range_max,
+                        ranges: msg.ranges,
+                        intensities: msg.intensities,
+                    };
+                    let raw = native_t
+                        .to_serialized_bytes()
+                        .context("Error encoding laser scan CDR")?;
+                    pubber.publish_raw(&raw)?;
+                }
                 mt_net::SensorTypeMapped::Lidar(l) => {
                     let native_t = PointCloud2 {
                         header: Header {
