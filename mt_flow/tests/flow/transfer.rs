@@ -4,15 +4,13 @@
 //! an embedded one shares the test process and cannot be killed the way a real
 //! partition kills it.
 
-use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mt_flow::{BytesSink, BytesSource, FlowConfig, FlowReceiver, FlowSender};
 use mt_pubsub::{CoordMode, Node, NodeConfig, Qos, Timing};
 
-/// Local-only Minot uses one fixed endpoint, so these must not overlap.
-static COORDINATOR_PORT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::{COORDINATOR_PORT, Coordinator, wait_until};
 
 fn test_timing() -> Timing {
     Timing {
@@ -22,71 +20,6 @@ fn test_timing() -> Timing {
         registration_timeout_ms: 5_000,
         peer_dead_threshold: 3,
     }
-}
-
-struct Coordinator {
-    child: Child,
-}
-
-impl Coordinator {
-    async fn start() -> Option<Self> {
-        let binary = coordinator_binary()?;
-        let child = Command::new(binary)
-            .arg("coordinator")
-            .arg("--local-only")
-            .env("RUST_LOG", "off")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let coordinator = Self { child };
-        if !wait_until(
-            Duration::from_secs(30),
-            mt_sea::network::local_router_is_running,
-        )
-        .await
-        {
-            return None;
-        }
-        Some(coordinator)
-    }
-
-    async fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        wait_until(Duration::from_secs(30), || {
-            !mt_sea::network::local_router_is_running()
-        })
-        .await;
-    }
-}
-
-impl Drop for Coordinator {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn coordinator_binary() -> Option<std::path::PathBuf> {
-    let mut dir = std::env::current_exe().ok()?;
-    dir.pop();
-    if dir.ends_with("deps") {
-        dir.pop();
-    }
-    let candidate = dir.join("minot");
-    candidate.is_file().then_some(candidate)
-}
-
-async fn wait_until(limit: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    let deadline = tokio::time::Instant::now() + limit;
-    while tokio::time::Instant::now() < deadline {
-        if condition() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    condition()
 }
 
 fn unique(prefix: &str) -> String {

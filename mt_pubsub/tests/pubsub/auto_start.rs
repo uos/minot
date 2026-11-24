@@ -64,7 +64,7 @@ fn simultaneous_auto_start_on_independent_ports() {
     for (group, port) in addresses.iter().enumerate() {
         for index in 0..8 {
             let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "auto_start_worker", "--nocapture"])
+                .args(["--exact", "auto_start::auto_start_worker", "--nocapture"])
                 .env("MINOT_ZENOH_PORT", port.to_string())
                 .env("MINOT_DOMAIN_ID", (port % 60000 + 1).to_string())
                 .env("MINOT_TEST_AUTO_START_DIR", &directory)

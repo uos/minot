@@ -240,6 +240,49 @@ async fn qos_and_types_are_checked_without_coordinator_registration() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reliable_waits_for_a_stalled_subscriber_past_the_send_budget() {
+    let (_seed, endpoint) = seed().await;
+    let budget = mt_sea::Timing {
+        registration_timeout_ms: 200,
+        ..Default::default()
+    };
+    let writer = Node::create(
+        NodeConfig::new("patient_writer")
+            .peer_transport(PeerTransport::Quic)
+            .mode(Qos::BestEffort)
+            .local_only(true)
+            .timing(budget)
+            .peer_endpoints(vec![endpoint.clone()]),
+    )
+    .await
+    .unwrap();
+    let reader = peer("stalled_reader", &endpoint).await;
+    let mut sub = reader
+        .create_subscriber::<String>("/peer/stalled".into(), 1, Qos::Reliable)
+        .await
+        .unwrap();
+    let publisher = writer
+        .create_publisher::<String>("/peer/stalled".into(), Qos::Reliable)
+        .await
+        .unwrap();
+    publisher
+        .wait_for_subscribers(Duration::from_secs(5))
+        .await
+        .unwrap();
+    publisher.publish(&"first".to_owned()).await.unwrap();
+    let second = publisher.clone();
+    let sending = tokio::spawn(async move { second.publish(&"second".to_owned()).await });
+    // The subscriber's queue is full for five send budgets.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    assert!(!sending.is_finished());
+    assert_eq!(receive(&mut sub).await, "first");
+    sending.await.unwrap().unwrap();
+    assert_eq!(receive(&mut sub).await, "second");
+    publisher.publish(&"third".to_owned()).await.unwrap();
+    assert_eq!(receive(&mut sub).await, "third");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn losing_a_reliable_peer_is_still_fatal() {
     let (_seed, endpoint) = seed().await;
     let reader = peer("fatal_reader", &endpoint).await;

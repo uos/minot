@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/SchemaStore/schemastore/refs/heads/master/src/schemas/json/github-workflow.json
+# Peer-mode pub/sub tests on both transports, repeated: one flaky run is a bug.
+
+name: pubsub
+
+on:
+  push:
+    paths:
+      - mt_pubsub/**
+      - mt_sea/**
+      - Cargo.lock
+      - scripts/test_pubsub_repeat.sh
+      - .forgejo/workflows/pubsub.yml
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-dev-resolute
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: apt-get update && apt-get install -y pkg-config libssl-dev
+      - name: Tests
+        run: scripts/test_pubsub_repeat.sh 20
+
+  # Shared memory and the QUIC receive path differ on macOS.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tests
+        run: scripts/test_pubsub_repeat.sh 20
