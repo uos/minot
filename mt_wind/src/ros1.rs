@@ -49,7 +49,7 @@ pub async fn run_dyn_wind(
     wind_name: &str,
     ready: tokio::sync::oneshot::Sender<()>,
 ) -> anyhow::Result<Option<()>> {
-    let nh = NodeHandle::new(&master_uri, &wind_name).await;
+    let nh = NodeHandle::new(master_uri, wind_name).await;
 
     let nh = match nh {
         Ok(nh) => nh,
@@ -72,9 +72,9 @@ pub async fn run_dyn_wind(
     let mut imu_publishers = HashMap::new();
     let mut odom_publishers = HashMap::new();
 
-    let mut wind_receiver = wind(&wind_name).await?;
+    let mut wind_receiver = wind(wind_name).await?;
 
-    if let Err(_) = ready.send(()) {
+    if ready.send(()).is_err() {
         log::warn!("ros1 wind could not signal to be ready to handle requests");
     }
 

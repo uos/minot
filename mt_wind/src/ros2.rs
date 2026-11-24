@@ -154,14 +154,14 @@ pub async fn run_dyn_wind(
 
     let mut wind_receiver = wind(wind_name).await?;
 
-    if let Err(_) = ready.send(()) {
+    if ready.send(()).is_err() {
         log::warn!("ros2 wind could not signal to be ready to handle requests");
     }
 
     while let Some(wind_data) = wind_receiver.recv().await {
         for data in wind_data {
             let qos = match data.qos {
-                Some(qos) => ros2::QosPolicies::try_from(Qos::from(qos))?,
+                Some(qos) => ros2::QosPolicies::from(Qos::from(qos)),
                 None => {
                     warn!("Received message without QOS, choosing system default");
                     // TODO debounce warning or only use info
@@ -233,7 +233,7 @@ pub async fn run_dyn_wind(
                     let cloud_msg = unsafe {
                         std::mem::transmute::<
                             ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::PointCloud2,
-                            _,
+                            ros2_interfaces_jazzy_serde::sensor_msgs::msg::PointCloud2,
                         >(cloud_msg)
                     };
                     pubber.async_publish(cloud_msg).await?;
@@ -259,9 +259,10 @@ pub async fn run_dyn_wind(
                     let pubber =
                         existing_pubber.expect("Should be inserted manually if not exists.");
                     let imu = unsafe {
-                        std::mem::transmute::<ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::Imu, _>(
-                            imu,
-                        )
+                        std::mem::transmute::<
+                            ros2_interfaces_jazzy_rkyv::sensor_msgs::msg::Imu,
+                            ros2_interfaces_jazzy_serde::sensor_msgs::msg::Imu,
+                        >(imu)
                     };
 
                     pubber.async_publish(imu).await?;
@@ -316,9 +317,10 @@ pub async fn run_dyn_wind(
                     let pubber =
                         existing_pubber.expect("Should be inserted manually if not exists.");
                     let odom_msg = unsafe {
-                        std::mem::transmute::<ros2_interfaces_jazzy_rkyv::nav_msgs::msg::Odometry, _>(
-                            odom_msg,
-                        )
+                        std::mem::transmute::<
+                            ros2_interfaces_jazzy_rkyv::nav_msgs::msg::Odometry,
+                            ros2_interfaces_jazzy_serde::nav_msgs::msg::Odometry,
+                        >(odom_msg)
                     };
 
                     pubber.async_publish(odom_msg).await?;
@@ -345,7 +347,7 @@ pub async fn run_dyn_wind(
                     let clock_msg = unsafe {
                         std::mem::transmute::<
                             ros2_interfaces_jazzy_rkyv::rosgraph_msgs::msg::Clock,
-                            _,
+                            ros2_interfaces_jazzy_serde::rosgraph_msgs::msg::Clock,
                         >(clock_msg)
                     };
 

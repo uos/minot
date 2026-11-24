@@ -175,7 +175,7 @@ pub async fn run_dyn_wind(
 
     let mut wind_receiver = wind(wind_name).await?;
 
-    if let Err(_) = ready.send(()) {
+    if ready.send(()).is_err() {
         log::warn!("ros2_r2r wind could not signal to be ready to handle requests");
     }
 
