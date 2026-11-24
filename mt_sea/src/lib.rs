@@ -3,6 +3,7 @@ pub mod client;
 pub mod coordinator;
 pub mod net;
 pub mod network;
+pub mod presence;
 pub mod ship;
 
 pub use net::{Durability, Qos, Reliability};
@@ -105,6 +106,8 @@ pub struct ConnectionState {
     connected: std::sync::atomic::AtomicBool,
     link_proven: std::sync::atomic::AtomicBool,
     heartbeating: std::sync::atomic::AtomicBool,
+    /// Where the coordinator of the live registration runs.
+    coordinator: std::sync::Mutex<presence::Relation>,
     /// Carries the new generation number to everything that needs to re-register.
     announce: tokio::sync::broadcast::Sender<u64>,
 }
@@ -123,6 +126,7 @@ impl ConnectionState {
             connected: std::sync::atomic::AtomicBool::new(true),
             link_proven: std::sync::atomic::AtomicBool::new(false),
             heartbeating: std::sync::atomic::AtomicBool::new(false),
+            coordinator: std::sync::Mutex::new(presence::Relation::Remote),
             announce,
         }
     }
@@ -196,6 +200,16 @@ impl ConnectionState {
         self.mark_link_unproven();
         self.connected
             .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How the coordinator of the live registration is placed relative to
+    /// this node. Remote until it welcomed this node.
+    pub fn coordinator_relation(&self) -> presence::Relation {
+        *self.coordinator.lock().unwrap()
+    }
+
+    pub(crate) fn set_coordinator(&self, relation: presence::Relation) {
+        *self.coordinator.lock().unwrap() = relation;
     }
 
     /// Publish a completed re-registration. Returns the new generation.

@@ -9,18 +9,26 @@ use mt_sea::{Coordinator, Qos, Reliability, ShipKind, WindData};
 
 const EMBEDDED_COORDINATOR_READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Receive client traffic until the idle deadline. A queued packet wins when
-/// the receiver and the timer become ready in the same poll, where
-/// `tokio::time::timeout` checks its deadline first and made a stalled executor
-/// report clients dead with their heartbeats still queued.
-async fn recv_before_idle_timeout<T: Clone>(
-    receiver: &mut tokio::sync::broadcast::Receiver<T>,
-    timeout: tokio::time::Duration,
-) -> Result<Result<T, tokio::sync::broadcast::error::RecvError>, ()> {
-    tokio::select! {
-        biased;
-        result = receiver.recv() => Ok(result),
-        _ = tokio::time::sleep(timeout) => Err(()),
+/// A client that shuts down says goodbye. Its channel stays open on this side,
+/// so the goodbye ends it as a closed channel would.
+fn goodbye_closes<T>(
+    received: Result<(Packet, T), tokio::sync::broadcast::error::RecvError>,
+) -> Result<(Packet, T), tokio::sync::broadcast::error::RecvError> {
+    match received {
+        Ok((packet, _)) if matches!(packet.data, PacketKind::Disconnect) => {
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        }
+        other => other,
+    }
+}
+
+/// Why a client counts as gone without having said so.
+fn gone_reason(relation: mt_sea::presence::Relation, timeout: tokio::time::Duration) -> String {
+    match relation {
+        mt_sea::presence::Relation::Remote => {
+            format!("no packet or heartbeat within {}ms", timeout.as_millis())
+        }
+        _ => "its process exited".to_owned(),
     }
 }
 
@@ -344,6 +352,11 @@ fn run_coordinator_with_ready(
                                 let client_idle_timeout = tokio::time::Duration::from_millis(
                                     client.disconnect_timeout_ms,
                                 );
+                                // A client on this machine or in this process
+                                // is there as long as its process is, however
+                                // long it stays silent. See `mt_sea::presence`.
+                                let client_relation = mt_sea::presence::Presence::current()
+                                    .relation(&client.presence);
                                 let inner_name = name.clone();
                                 let rat_coord_tx = coord_tx_new_client.clone();
                                 let winds_inner = std::sync::Arc::clone(&winds_changer);
@@ -359,13 +372,17 @@ fn run_coordinator_with_ready(
                                 let name_for_task = name.clone();
                                 // spawn task to handle variable requests for this rat
                                 let handle = tokio::spawn(async move {
+                                    let client_liveness = mt_sea::presence::Liveness::new(
+                                        client_relation,
+                                        client_idle_timeout,
+                                    );
                                     match inner_name.as_str() {
                                         COMPARE_NODE_NAME => loop {
-                                            match recv_before_idle_timeout(
-                                                &mut client_news,
-                                                client_idle_timeout,
-                                            )
-                                            .await
+                                            match client_liveness
+                                                .next(client_news.recv())
+                                                .await
+                                                .map(goodbye_closes)
+                                                .ok_or(())
                                             {
                                                 Ok(Ok((packet, _))) => match packet.data {
                                                     PacketKind::RuleAppend {
@@ -493,9 +510,10 @@ fn run_coordinator_with_ready(
                                                         .remove(COMPARE_NODE_NAME);
                                                     return;
                                                 }
-                                                Err(_elapsed) => {
+                                                Err(()) => {
                                                     info!(
-                                                        "Minot TUI timed out (no heartbeat), treating as disconnected"
+                                                        "Minot TUI gone ({}), treating as disconnected",
+                                                        gone_reason(client_relation, client_idle_timeout)
                                                     );
                                                     connected_clients_inner
                                                         .write()
@@ -507,11 +525,11 @@ fn run_coordinator_with_ready(
                                         },
                                         _ => {
                                             loop {
-                                                match recv_before_idle_timeout(
-                                                    &mut client_news,
-                                                    client_idle_timeout,
-                                                )
-                                                .await
+                                                match client_liveness
+                                                    .next(client_news.recv())
+                                                    .await
+                                                    .map(goodbye_closes)
+                                                    .ok_or(())
                                                 {
                                                     Ok(Ok((packet, _))) => {
                                                         match packet.data {
@@ -719,9 +737,9 @@ fn run_coordinator_with_ready(
                                                             // requests, so a silent teardown hangs
                                                             // its next bacon() with no diagnostic.
                                                             warn!(
-                                                                "Client {} timed out (no packet or heartbeat within {}ms), treating as disconnected",
+                                                                "Client {} gone ({}), treating as disconnected",
                                                                 inner_name,
-                                                                client_idle_timeout.as_millis()
+                                                                gone_reason(client_relation, client_idle_timeout)
                                                             );
                                                         } else {
                                                             info!(
@@ -816,7 +834,7 @@ fn run_coordinator_with_ready(
                                     std::sync::Arc::clone(&wind_clients_for_spawn);
                                 let wind_recv_handle = tokio::spawn(async move {
                                     loop {
-                                        match client_news.recv().await {
+                                        match goodbye_closes(client_news.recv().await) {
                                             Ok((packet, _)) => match packet.data {
                                                 PacketKind::Acknowledge => {
                                                     debug!(

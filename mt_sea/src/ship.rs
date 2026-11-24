@@ -561,8 +561,12 @@ impl crate::Ship for NetworkShipImpl {
 
             // The reply exists only in this broadcast stream, whose 256-packet
             // channel drops the oldest on lag. A reply among those is gone for
-            // good, so the wait below is bounded: an unbounded one would hang
-            // the caller with no error and no timeout.
+            // good, so a lag fails the wait or a deadline ends it: an unbounded
+            // wait would hang the caller with no error. Only a remote
+            // coordinator gets a deadline, since silence is all that tells
+            // whether it is still there.
+            let remote =
+                self.connection.coordinator_relation() == crate::presence::Relation::Remote;
             let answer = async {
                 loop {
                     match sub.recv().await {
@@ -588,7 +592,13 @@ impl crate::Ship for NetworkShipImpl {
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             // The answer may have been among the dropped
-                            // packets, so keep waiting for the deadline below.
+                            // packets. A remote coordinator's deadline below
+                            // ends the wait, a local one has none.
+                            if !remote {
+                                return Err(anyhow!(
+                                    "ask_for_action receiver lagged by {n} messages, the routing answer for '{variable_name}' may be lost"
+                                ));
+                            }
                             log::warn!("ask_for_action receiver lagged by {n} messages");
                             continue;
                         }
@@ -602,11 +612,40 @@ impl crate::Ship for NetworkShipImpl {
             };
 
             let deadline = self.timing.registration_timeout();
-            match timeout(deadline, answer).await {
-                Ok(result) => result,
-                Err(_) => Err(anyhow!(
-                    "no routing answer for '{variable_name}' from the coordinator within {deadline:?}"
-                )),
+            if remote {
+                return match timeout(deadline, answer).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow!(
+                        "no routing answer for '{variable_name}' from the coordinator within {deadline:?}"
+                    )),
+                };
+            }
+            // A coordinator on this machine answers as long as it is there,
+            // which its process tells. Losing it ends this node or its
+            // registration, and with it the wait.
+            tokio::pin!(answer);
+            let mut generations = self.connection.subscribe();
+            let started = tokio::time::Instant::now();
+            loop {
+                tokio::select! {
+                    result = &mut answer => return result,
+                    _ = self.disconnect.cancelled() => {
+                        return Err(anyhow!(
+                            "the coordinator was lost while '{variable_name}' waited for its routing answer"
+                        ));
+                    }
+                    _ = generations.recv() => {
+                        return Err(anyhow!(
+                            "the coordinator registration changed while '{variable_name}' waited for its routing answer"
+                        ));
+                    }
+                    _ = tokio::time::sleep(deadline) => {
+                        log::warn!(
+                            "'{variable_name}' waits for its routing answer from the coordinator since {:.1}s",
+                            started.elapsed().as_secs_f64()
+                        );
+                    }
+                }
             }
         } else {
             drop(client);
@@ -702,24 +741,48 @@ fn newly_added_shoot_targets(
     (!added.is_empty()).then_some((*id, added))
 }
 
-/// Send a Zenoh query to a peer's heartbeat key and return Ok if a reply arrives.
-async fn ping_peer(session: &zenoh::Session, key: &str) -> anyhow::Result<()> {
+/// Why a ping got no answer.
+enum PingFailure {
+    /// Nobody serves the peer's heartbeat key, or it answered with an error.
+    /// The peer is certainly not there.
+    Absent,
+    /// No answer within the timeout. The peer may be gone or only slow.
+    Silent,
+}
+
+/// Send a Zenoh query to a peer's heartbeat key. A reply carries where the
+/// peer runs, `None` from an older peer that does not say.
+async fn ping_peer(
+    session: &zenoh::Session,
+    key: &str,
+    timeout_dur: Duration,
+) -> Result<Option<crate::presence::Presence>, PingFailure> {
     let replies = session
         .get(key)
         .priority(zenoh::qos::Priority::DataHigh)
         .wait()
-        .map_err(|e| anyhow!("ping_peer: failed to send query: {}", e))?;
-    replies
-        .recv_async()
+        .map_err(|error| {
+            debug!("ping_peer: failed to send query: {error}");
+            PingFailure::Silent
+        })?;
+    let reply = timeout(timeout_dur, replies.recv_async())
         .await
-        .map_err(|_| anyhow!("ping_peer: no reply received"))?
-        .result()
-        .map(|_| ())
-        .map_err(|_| anyhow!("ping_peer: peer replied with error"))
+        .map_err(|_| PingFailure::Silent)?
+        // The query ends without a reply when nobody serves the key.
+        .map_err(|_| PingFailure::Absent)?;
+    let sample = reply.result().map_err(|_| PingFailure::Absent)?;
+    Ok(crate::presence::Presence::from_bytes(
+        &sample.payload().to_bytes(),
+    ))
 }
 
-/// Continuously ping a peer and send `PeerDead` to the coordinator after
-/// `PEER_DEAD_THRESHOLD` consecutive failures.
+/// Continuously ping a peer and send `PeerDead` to the coordinator once it is
+/// gone.
+///
+/// A remote peer is gone after `PEER_DEAD_THRESHOLD` consecutive pings without
+/// an answer. A peer on this machine is gone when its process exits or nobody
+/// serves its heartbeat key any more, and a slow answer does not count: the
+/// peer is there, only paused or busy.
 ///
 /// The cancellation token belongs to the *observer* and is only an input here:
 /// cancelling it on missed peer heartbeats would make a server kill itself
@@ -736,38 +799,50 @@ async fn monitor_peer(
     let interval = timing.heartbeat_interval();
     let timeout_dur = timing.disconnect_timeout();
     let mut consecutive_failures = 0u32;
+    // Learned from the first answer.
+    let mut liveness: Option<crate::presence::Liveness> = None;
 
-    loop {
+    let reason = loop {
+        let exited = async {
+            match &liveness {
+                Some(liveness) => liveness.exited().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = disconnect.cancelled() => return,
+            _ = exited => break "its process exited".to_owned(),
             _ = tokio::time::sleep(interval) => {}
         }
 
-        let alive = tokio::time::timeout(timeout_dur, ping_peer(&session, &key))
-            .await
-            .is_ok_and(|r| r.is_ok());
-
-        if alive {
-            consecutive_failures = 0;
-        } else {
-            consecutive_failures += 1;
-            if consecutive_failures >= timing.peer_dead_threshold {
-                warn!(
-                    "Peer {} declared dead after {} consecutive ping failures",
-                    peer_name, consecutive_failures
-                );
-                let packet = crate::net::Packet {
-                    header: crate::net::Header::default(),
-                    data: PacketKind::PeerDead {
-                        ship: peer_name.clone(),
-                    },
-                };
-                // Best effort: the coordinator may already be gone too.
-                coord_tx.send(packet).await.ok();
-                return;
+        let remote = liveness
+            .as_ref()
+            .is_none_or(|liveness| liveness.relation() == crate::presence::Relation::Remote);
+        match ping_peer(&session, &key, timeout_dur).await {
+            Ok(presence) => {
+                consecutive_failures = 0;
+                if liveness.is_none() {
+                    let relation = crate::presence::Presence::relation_to(presence.as_ref());
+                    debug!("Peer {peer_name} is watched by {relation:?}");
+                    liveness = Some(crate::presence::Liveness::new(relation, timeout_dur));
+                }
+            }
+            Err(PingFailure::Silent) if !remote => {}
+            Err(_) => {
+                consecutive_failures += 1;
+                if consecutive_failures >= timing.peer_dead_threshold {
+                    break format!("{consecutive_failures} consecutive ping failures");
+                }
             }
         }
-    }
+    };
+    warn!("Peer {peer_name} declared dead after {reason}");
+    let packet = crate::net::Packet {
+        header: crate::net::Header::default(),
+        data: PacketKind::PeerDead { ship: peer_name },
+    };
+    // Best effort: the coordinator may already be gone too.
+    coord_tx.send(packet).await.ok();
 }
 
 /// Watch the coordinator link for the lifetime of the node.
@@ -961,7 +1036,11 @@ impl NetworkShipImpl {
         self.disconnect.cancel();
         let client = Arc::clone(&self.client);
         self.runtime_handle.spawn(async move {
-            let session = client.lock().await.session();
+            let session = {
+                let client = client.lock().await;
+                client.say_goodbye().await;
+                client.session()
+            };
             crate::client::forget_session_senders(session.zid());
             if let Err(e) = session.close().await {
                 debug!("Closing session on shutdown failed: {e}");

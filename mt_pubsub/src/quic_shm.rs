@@ -481,13 +481,14 @@ mod unix {
         }
 
         /// The ordered sample of topic `hash` that `peer` announced under
-        /// `token` on its stream.
+        /// `token` on its stream. Without a `budget` it waits until the
+        /// sample arrives.
         pub(crate) async fn take(
             &self,
             peer: u64,
             token: u64,
             hash: u64,
-            budget: Duration,
+            budget: Option<Duration>,
         ) -> Option<Bytes> {
             let search = async {
                 loop {
@@ -501,7 +502,10 @@ mod unix {
                     arrived.await;
                 }
             };
-            tokio::time::timeout(budget, search).await.ok()
+            match budget {
+                Some(budget) => tokio::time::timeout(budget, search).await.ok(),
+                None => Some(search.await),
+            }
         }
     }
 
@@ -621,7 +625,13 @@ mod none {
             _: impl Fn(u64, Bytes) + Clone + Send + Sync + 'static,
         ) {
         }
-        pub(crate) async fn take(&self, _: u64, _: u64, _: u64, _: Duration) -> Option<Bytes> {
+        pub(crate) async fn take(
+            &self,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: Option<Duration>,
+        ) -> Option<Bytes> {
             None
         }
     }

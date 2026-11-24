@@ -208,10 +208,15 @@ pub enum PacketKind {
         /// it gone. Sent by the client because only it knows what kind of link
         /// it is on. See `crate::Timing`.
         disconnect_timeout_ms: u64,
+        /// Where the client runs. It decides how the coordinator knows that
+        /// the client is still there, see `crate::presence`.
+        presence: crate::presence::Presence,
     },
     Welcome {
         addr: crate::NetworkShipAddress,
         wait_for_ack: bool,
+        /// Where the coordinator runs, for the client to watch it the same way.
+        presence: crate::presence::Presence,
     },
     Heartbeat,
     Disconnect,
@@ -285,6 +290,8 @@ pub struct ShipHandle {
     pub node_mode: Qos,
     /// How patient this client asked the coordinator to be with it.
     pub disconnect_timeout_ms: u64,
+    /// Where the client runs.
+    pub presence: crate::presence::Presence,
 }
 
 /// Zenoh-based Sea coordinator.
@@ -354,6 +361,7 @@ impl Sea {
                     domain_id: client_domain_id,
                     node_mode,
                     disconnect_timeout_ms,
+                    presence,
                 } = packet.data
                 {
                     if client_domain_id != domain_id {
@@ -516,6 +524,7 @@ impl Sea {
                         data: PacketKind::Welcome {
                             addr: client_addr.clone(),
                             wait_for_ack: current_wait_for_ack,
+                            presence: crate::presence::Presence::current(),
                         },
                     };
 
@@ -552,6 +561,7 @@ impl Sea {
                         remove_rules_on_disconnect,
                         node_mode,
                         disconnect_timeout_ms,
+                        presence,
                     };
 
                     if let Err(e) = clients_tx_inner.send(ship_handle) {

@@ -875,8 +875,8 @@ impl Client {
             }
         });
 
-        // Lets peers ping this node directly. Any query gets an empty payload
-        // back.
+        // Lets peers ping this node directly. Any query gets where this node
+        // runs back, see `crate::presence`.
         let heartbeat_key = format!("minot/{}/heartbeat/{}", domain_id, ship_name_key);
         let heartbeat_queryable = session
             .declare_queryable(&heartbeat_key)
@@ -889,7 +889,8 @@ impl Client {
         tokio::spawn(async move {
             while let Ok(query) = heartbeat_queryable.recv_async().await {
                 let key_expr = query.key_expr().clone();
-                let _ = query.reply(key_expr, &[0u8; 1]).wait();
+                let presence = crate::presence::Presence::current().to_bytes();
+                let _ = query.reply(key_expr, &presence[..]).wait();
             }
         });
 
@@ -1004,9 +1005,12 @@ impl Client {
         let connection_for_watch = std::sync::Arc::clone(&self.connection);
         let registration_timeout = self.timing.registration_timeout();
         let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel::<()>();
-        let (reg_done_tx, mut reg_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let (reg_done_tx, mut reg_done_rx) =
+            tokio::sync::oneshot::channel::<crate::presence::Presence>();
 
         tokio::spawn(async move {
+            // Where the coordinator runs, from its welcome.
+            let coordinator;
             // Phase 1: registration and wait_for_ack take as long as they take.
             loop {
                 tokio::select! {
@@ -1039,12 +1043,16 @@ impl Client {
                         }
                     }
                     // Fires once register() has completed, wait_for_ack included.
-                    _ = &mut reg_done_rx => break,
+                    presence = &mut reg_done_rx => {
+                        coordinator = presence.ok();
+                        break;
+                    }
                 }
             }
 
-            // Phase 2: the coordinator must echo this node's heartbeats within
-            // its configured disconnect timeout.
+            // Phase 2: a coordinator on this machine or in this process is
+            // there as long as its process is. One elsewhere must echo this
+            // node's heartbeats within its configured disconnect timeout.
             //
             // The detector arms on the first echo, which cannot arrive before
             // this node has sent its first heartbeat, up to one interval later.
@@ -1061,6 +1069,12 @@ impl Client {
             // Also covers the coordinator still setting itself up, hence the
             // generous window.
             let startup_grace = disconnect_timeout + registration_timeout;
+            let relation = crate::presence::Presence::relation_to(coordinator.as_ref());
+            let remote = relation == crate::presence::Relation::Remote;
+            let liveness = crate::presence::Liveness::new(relation, disconnect_timeout);
+            if !remote {
+                debug!("{ship_kind_clone:?} watches its coordinator by {relation:?}");
+            }
             loop {
                 let wait = if received_first {
                     disconnect_timeout
@@ -1071,14 +1085,18 @@ impl Client {
                 // deadline, which matters when a stalled runtime makes both
                 // ready at once. `timeout()` checks the timer first and caused
                 // false disconnects there.
-                let result = tokio::select! {
-                    biased;
-                    sample = coord_subscriber.recv_async() => Ok(sample),
-                    _ = tokio::time::sleep(wait) => Err(()),
+                let result = if remote {
+                    tokio::select! {
+                        biased;
+                        sample = coord_subscriber.recv_async() => Ok(sample),
+                        _ = tokio::time::sleep(wait) => Err(()),
+                    }
+                } else {
+                    liveness.next(coord_subscriber.recv_async()).await.ok_or(())
                 };
                 if result.is_ok() {
                     silent_for = tokio::time::Duration::ZERO;
-                } else if !received_first {
+                } else if remote && !received_first {
                     // Unarmed: give up only once this node is asking for
                     // replies and has waited out the grace period.
                     silent_for += wait;
@@ -1129,7 +1147,15 @@ impl Client {
                         let _ = disconnect_tx.send(());
                         break;
                     }
-                    Err(_elapsed) => {
+                    Err(()) if !remote => {
+                        warn!(
+                            "Coordinator process of {:?} exited — coordinator gone",
+                            ship_kind_clone
+                        );
+                        let _ = disconnect_tx.send(());
+                        break;
+                    }
+                    Err(()) => {
                         warn!(
                             "Coordinator heartbeat timeout for {:?} — coordinator unreachable",
                             ship_kind_clone
@@ -1152,6 +1178,7 @@ impl Client {
                 domain_id: self.domain_id,
                 node_mode: self.node_mode,
                 disconnect_timeout_ms: self.timing.disconnect_timeout_ms,
+                presence: crate::presence::Presence::current(),
             },
         };
 
@@ -1187,6 +1214,7 @@ impl Client {
                     if let PacketKind::Welcome {
                         addr: _,
                         wait_for_ack,
+                        presence,
                     } = packet.data
                     {
                         debug!("Received welcome from coordinator");
@@ -1202,7 +1230,11 @@ impl Client {
 
                         // Registration is complete, so the receive task
                         // switches to timeout mode.
-                        let _ = reg_done_tx.send(());
+                        self.connection
+                            .set_coordinator(crate::presence::Presence::relation_to(Some(
+                                &presence,
+                            )));
+                        let _ = reg_done_tx.send(presence);
                         return Ok(disconnect_rx);
                     }
                 }
@@ -1238,6 +1270,28 @@ impl Client {
                     }
                 }
             }
+        }
+    }
+
+    /// Tell the coordinator that this node shuts down. A coordinator on this
+    /// machine waits for a silent node as long as its process runs, and the
+    /// process may well outlive the node.
+    pub(crate) async fn say_goodbye(&self) {
+        let ship_name = match &self.kind {
+            ShipKind::Rat(name) | ShipKind::Wind(name) => name,
+        };
+        let key = format!(
+            "minot/{}/clients/{}/coord",
+            self.domain_id,
+            sanitize_key(ship_name)
+        );
+        let packet = Packet {
+            header: crate::net::Header::default(),
+            data: PacketKind::Disconnect,
+        };
+        let bytes = to_bytes::<rkyv::rancor::Error>(&packet).expect("Failed to serialize goodbye");
+        if let Err(error) = self.session.put(key, &*bytes).await {
+            debug!("Failed to say goodbye to the coordinator: {error}");
         }
     }
 

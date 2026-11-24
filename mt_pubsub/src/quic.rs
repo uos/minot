@@ -64,10 +64,12 @@ fn env_ms(name: &str, default: u64) -> Duration {
             .unwrap_or(default),
     )
 }
-/// A connection that stays silent this long is dropped and dialed again.
-/// QUIC backs its probes off exponentially during an outage, so an old
-/// connection can stay quiet for seconds after the peer is back in range,
-/// while a new handshake takes one round trip.
+/// A connection to a remote node that stays silent this long is dropped and
+/// dialed again. QUIC backs its probes off exponentially during an outage, so
+/// an old connection can stay quiet for seconds after the peer is back in
+/// range, while a new handshake takes one round trip. Connections to nodes on
+/// this machine are not timed, see [`watch_liveness`]. The timeout also bounds
+/// the handshake and the hello.
 fn idle_timeout() -> Duration {
     env_ms("MINOT_QUIC_IDLE_MS", 3000)
 }
@@ -111,6 +113,8 @@ enum Control {
         peers: Vec<(u64, String)>,
         /// Shared memory socket of the node, empty without one.
         shm: String,
+        /// Where the node runs, which decides how its liveness is watched.
+        presence: mt_sea::presence::Presence,
     },
     Peers(Vec<(u64, String)>),
     Declare {
@@ -121,6 +125,9 @@ enum Control {
     },
     Undeclare(String),
     Torpedo(String),
+    /// Sent to a remote peer every third of [`idle_timeout`], so silence
+    /// means the peer or the link is gone.
+    Ping,
 }
 async fn write_control(stream: &mut quinn::SendStream, control: &Control) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(control)?;
@@ -191,8 +198,11 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 pub(crate) fn transport_config(initial_window: Option<u64>) -> Result<quinn::TransportConfig> {
     let idle = idle_timeout();
     let mut transport = quinn::TransportConfig::default();
+    // QUIC's own idle timeout cannot tell a paused node on this machine from
+    // a dead one. `watch_liveness` decides per connection instead. The
+    // keep-alives hold NAT mappings open.
     transport
-        .max_idle_timeout(Some(idle.try_into()?))
+        .max_idle_timeout(None)
         .keep_alive_interval(Some(idle / 3))
         .max_concurrent_uni_streams(1024u32.into())
         .max_concurrent_bidi_streams(1024u32.into())
@@ -576,7 +586,7 @@ impl Inner {
         if let Some(address) = dialing {
             self.state.lock().unwrap().dialing.remove(&address);
         }
-        let (mut control_tx, mut control_rx, remote, mode, peers, shm) = match greeting {
+        let (mut control_tx, mut control_rx, remote, mode, peers, shm, presence) = match greeting {
             Ok(greeting) => greeting,
             Err(error) => {
                 conn.close(1u32.into(), b"handshake");
@@ -585,6 +595,7 @@ impl Inner {
         };
         let dialer = if dialed { self.id } else { remote };
         let (queue, mut queued) = mpsc::unbounded_channel();
+        let pings = queue.clone();
         {
             let mut state = self.state.lock().unwrap();
             if let Some(old) = state.peers.get(&remote) {
@@ -629,10 +640,14 @@ impl Inner {
                 },
             );
         }
+        let relation = mt_sea::presence::Presence::relation_to(Some(&presence));
         log::debug!(
-            "QUIC peer {remote:016x} connected at {}",
+            "QUIC peer {remote:016x} connected at {}, watched by {relation:?}",
             conn.remote_address()
         );
+        // Every control message from the peer counts as hearing from it.
+        let heard = Arc::new(tokio::sync::Notify::new());
+        watch_liveness(conn.clone(), relation, pings, Arc::clone(&heard));
         self.learn_all(peers, conn.remote_address());
         if self.shm.is_some() {
             // Not awaited before the peer is registered: until then the
@@ -662,6 +677,7 @@ impl Inner {
         let reader = conn.clone();
         tokio::spawn(async move {
             while let Ok(control) = read_control(&mut control_rx).await {
+                heard.notify_one();
                 node.on_control(remote, &reader, control);
             }
             close(&reader, 1, b"control");
@@ -755,6 +771,7 @@ impl Inner {
         u8,
         Vec<(u64, String)>,
         String,
+        mt_sea::presence::Presence,
     )> {
         let exchange = async {
             let mut send = conn.open_uni().await?;
@@ -772,6 +789,7 @@ impl Inner {
                 mode: self.mode,
                 peers,
                 shm: self.shm.as_ref().map(|hub| hub.path()).unwrap_or_default(),
+                presence: mt_sea::presence::Presence::current(),
             };
             write_control(&mut send, &hello).await?;
             // Streams are accepted in the order the peer opened them.
@@ -782,6 +800,7 @@ impl Inner {
                 mode,
                 peers,
                 shm,
+                presence,
             } = read_control(&mut recv).await?
             else {
                 bail!("peer did not start with a hello");
@@ -793,7 +812,7 @@ impl Inner {
                 state.myself.insert(conn.remote_address());
                 bail!("connected to self");
             }
-            Ok((send, recv, id, mode, peers, shm))
+            Ok((send, recv, id, mode, peers, shm, presence))
         };
         tokio::time::timeout(idle_timeout(), exchange)
             .await
@@ -816,7 +835,7 @@ impl Inner {
     }
     fn on_control(self: &Arc<Self>, remote: u64, conn: &quinn::Connection, control: Control) {
         match control {
-            Control::Hello { .. } => {}
+            Control::Hello { .. } | Control::Ping => {}
             Control::Peers(peers) => self.learn_all(peers, conn.remote_address()),
             Control::Torpedo(message) => {
                 log::warn!("pub/sub peer failed: {message}");
@@ -898,7 +917,9 @@ impl Inner {
                 let token = u64::from_le_bytes(token);
                 // Sent before its token, so normally here already.
                 let hub = self.shm.as_ref().context("no shared memory")?;
-                hub.take(remote, token, hash, self.timeout)
+                // A reliable sample waits for its data as long as the
+                // connection lasts, like its publisher waits for the ack.
+                hub.take(remote, token, hash, (!ack).then_some(self.timeout))
                     .await
                     .context("shared sample did not arrive")?
             } else {
@@ -1382,7 +1403,15 @@ impl<T: Sendable> QuicPublisher<T> {
             }
             anyhow::Ok(accepted)
         };
-        let failure = match tokio::time::timeout(inner.timeout, delivery).await {
+        // Reliable waits for its subscribers as long as they are connected. A
+        // slow subscriber is alive, and a lost connection fails the delivery.
+        // TryReliable gives up after the send budget.
+        let outcome = if ack {
+            Ok(without_deadline(delivery, &state.key, inner.timeout).await)
+        } else {
+            tokio::time::timeout(inner.timeout, delivery).await
+        };
+        let failure = match outcome {
             Ok(Ok(true)) => return Ok(()),
             Ok(Ok(false)) => anyhow!("a subscriber rejected the sample"),
             Ok(Err(error)) => error,
@@ -1427,6 +1456,80 @@ fn now<F: std::future::Future>(future: F) -> Option<F::Output> {
 fn close(conn: &quinn::Connection, code: u32, reason: &[u8]) {
     if conn.close_reason().is_none() {
         conn.close(code.into(), reason);
+    }
+}
+
+/// Close `conn` once its peer is gone. A remote peer is gone when
+/// [`idle_timeout`] passes without a control message, although both sides
+/// send a ping every third of it. A peer on this machine is gone when its
+/// process exits, however long it is silent, as when it is paused or swapped
+/// out. A peer in this process closes its connections itself.
+fn watch_liveness(
+    conn: quinn::Connection,
+    relation: mt_sea::presence::Relation,
+    control: mpsc::UnboundedSender<Control>,
+    heard: Arc<tokio::sync::Notify>,
+) {
+    use mt_sea::presence::Relation;
+    match relation {
+        Relation::SameProcess => {}
+        Relation::SameHost { pid } => {
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = conn.closed() => {}
+                    _ = mt_sea::presence::exited(pid) => close(&conn, 2, b"process exited"),
+                }
+            });
+        }
+        Relation::Remote => {
+            let idle = idle_timeout();
+            let pinged = conn.clone();
+            tokio::spawn(async move {
+                let mut pings = tokio::time::interval(idle / 3);
+                loop {
+                    tokio::select! {
+                        _ = pinged.closed() => return,
+                        _ = pings.tick() => {
+                            if control.send(Control::Ping).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = conn.closed() => return,
+                        _ = heard.notified() => {}
+                        _ = tokio::time::sleep(idle) => {
+                            close(&conn, 2, b"idle");
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Await a reliable delivery for as long as it takes. A warning every
+/// `interval` tells that the publisher waits for its subscribers.
+async fn without_deadline<F: std::future::Future>(
+    delivery: F,
+    key: &str,
+    interval: Duration,
+) -> F::Output {
+    tokio::pin!(delivery);
+    let started = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(interval, &mut delivery).await {
+            Ok(output) => return output,
+            Err(_) => log::warn!(
+                "Reliable sample on {key} waits for its subscribers since {:.1}s",
+                started.elapsed().as_secs_f64()
+            ),
+        }
     }
 }
 
@@ -1554,5 +1657,63 @@ impl<T: Sendable> QuicSubscriber<T> {
     }
     pub(crate) async fn next_archived(&mut self) -> Option<ArchivedMessage<T>> {
         self.chan.recv().await
+    }
+}
+
+#[cfg(test)]
+mod liveness_tests {
+    use super::*;
+
+    /// A connection between two endpoints on this machine. It stays open as
+    /// long as both endpoints and both of its ends are held.
+    async fn connection() -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
+        let (server, client) = quic_configs(false, None).unwrap();
+        let endpoint = |server: Option<quinn::ServerConfig>| {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let runtime = quinn::default_runtime().unwrap();
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime).unwrap()
+        };
+        let listener = endpoint(Some(server));
+        let mut dialer = endpoint(None);
+        dialer.set_default_client_config(client);
+        let address = listener.local_addr().unwrap();
+        let (dialed, accepted) = tokio::join!(
+            async { dialer.connect(address, "minot").unwrap().await.unwrap() },
+            async { listener.accept().await.unwrap().await.unwrap() },
+        );
+        (listener, dialer, dialed, accepted)
+    }
+
+    #[tokio::test]
+    async fn a_remote_peer_stays_while_it_pings_and_is_closed_once_silent() {
+        let (_listener, _dialer, conn, _accepted) = connection().await;
+        let heard = Arc::new(tokio::sync::Notify::new());
+        let (control, mut sent) = mpsc::unbounded_channel();
+        watch_liveness(
+            conn.clone(),
+            mt_sea::presence::Relation::Remote,
+            control,
+            Arc::clone(&heard),
+        );
+        // The peer answers every ping, as a live remote peer does.
+        let answering = tokio::spawn(async move {
+            while let Some(Control::Ping) = sent.recv().await {
+                heard.notify_one();
+            }
+        });
+        let idle = idle_timeout();
+        assert!(
+            tokio::time::timeout(idle * 2, conn.closed()).await.is_err(),
+            "a pinging peer stays connected"
+        );
+        answering.abort();
+        tokio::time::timeout(idle * 2, conn.closed())
+            .await
+            .expect("a silent peer is closed after the idle timeout");
     }
 }
