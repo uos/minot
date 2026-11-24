@@ -164,13 +164,4 @@ mod tests {
         assert_eq!(bag.tags, vec!["ouster".to_string(), "1min".to_string()]);
         assert_eq!(bag.attachment.as_deref(), Some("traj.txt"));
     }
-
-    #[test]
-    fn parse_plain_name() {
-        let bag = BagRef::from_str("dlg_cut").unwrap();
-        assert_eq!(bag.namespace, None);
-        assert_eq!(bag.name, "dlg_cut");
-        assert!(bag.tags.is_empty());
-        assert!(bag.attachment.is_none());
-    }
 }

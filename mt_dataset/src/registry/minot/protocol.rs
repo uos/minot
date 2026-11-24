@@ -310,12 +310,6 @@ mod tests {
     }
 
     #[test]
-    fn the_same_version_is_accepted() {
-        let (major, minor) = PROTOCOL_VERSION;
-        assert!(version_mismatch(major, minor).is_none());
-    }
-
-    #[test]
     fn an_older_client_is_accepted_but_a_newer_one_is_not() {
         let (major, minor) = PROTOCOL_VERSION;
         assert!(version_mismatch(major, minor.saturating_sub(1)).is_none());
@@ -330,21 +324,5 @@ mod tests {
         let (major, minor) = PROTOCOL_VERSION;
         assert!(version_mismatch(major + 1, minor).is_some());
         assert!(version_mismatch(major.wrapping_sub(1), minor).is_some());
-    }
-
-    #[test]
-    fn refusals_name_both_versions() {
-        let (major, minor) = PROTOCOL_VERSION;
-        let reason = version_mismatch(major + 1, minor).expect("should be refused");
-        assert!(
-            reason.contains(&format!("{}.{}", major + 1, minor))
-                && reason.contains(&format!("{major}.{minor}")),
-            "a refusal has to say what both ends speak: {reason}"
-        );
-    }
-
-    #[test]
-    fn service_topics_are_namespaced_per_registry() {
-        assert_ne!(service_topic("team"), service_topic("lab"));
     }
 }

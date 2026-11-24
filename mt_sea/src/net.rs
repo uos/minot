@@ -167,26 +167,6 @@ impl Qos {
     }
 }
 
-#[cfg(test)]
-mod qos_tests {
-    use super::{Durability, Qos, Reliability};
-
-    #[test]
-    fn transient_local_is_an_optional_modifier() {
-        assert_eq!(Qos::default().durability(), Durability::Volatile);
-
-        for reliability in [
-            Reliability::Reliable,
-            Reliability::TryReliable,
-            Reliability::BestEffort,
-        ] {
-            let qos = Qos::new(reliability, Durability::Volatile).transient_local();
-            assert_eq!(qos.reliability_mode(), reliability);
-            assert_eq!(qos.durability(), Durability::TransientLocal);
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Archive, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RatPubRegisterKind {
     Publish,

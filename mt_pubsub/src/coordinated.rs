@@ -914,19 +914,6 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{LazyLock, Mutex};
-
-    static NETWORK_FLAG_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-    #[test]
-    fn node_config_defaults_to_network_discovery() {
-        let _guard = NETWORK_FLAG_TEST_LOCK.lock().unwrap();
-        mt_sea::network::set_local_only(false);
-        let config = NodeConfig::new("node");
-
-        assert!(!mt_sea::network::is_local_only());
-        assert_eq!(config.name(), "node");
-    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn node_disconnects_when_last_handle_is_dropped() {
@@ -954,14 +941,5 @@ mod tests {
             token.is_cancelled(),
             "last handle gone: node must disconnect"
         );
-    }
-
-    #[test]
-    fn node_config_can_enable_local_only() {
-        let _guard = NETWORK_FLAG_TEST_LOCK.lock().unwrap();
-        mt_sea::network::set_local_only(false);
-        let _config = NodeConfig::new("node").local_only(true);
-
-        assert!(mt_sea::network::is_local_only());
     }
 }

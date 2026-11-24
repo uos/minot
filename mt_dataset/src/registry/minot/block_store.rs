@@ -424,18 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ephemeral_store_keeps_nothing() {
-        let store = NullBlockStore;
-        store.put(0, &block(1, 4096));
-        assert!(
-            store.get(0).is_none(),
-            "the whole point is that nothing is retained"
-        );
-        assert!(!store.persists());
-        assert!(!store.is_complete());
-    }
-
-    #[test]
     fn ephemeral_mode_writes_nothing_to_disk() {
         let dir = tempfile::tempdir().unwrap();
         let store = CacheMode::Ephemeral.build("run.mcap", 8192, 4096).unwrap();

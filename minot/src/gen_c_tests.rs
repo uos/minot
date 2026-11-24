@@ -3,20 +3,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_and_generate_simple_struct() {
-        let input = "
-            struct Simple {
-                a: u32,
-                b: f64,
-            }
-        ";
-        let output = parse_and_generate(input, "Simple").unwrap();
-        assert!(output.contains("uint32_t a;"));
-        assert!(output.contains("double b;"));
-        assert!(output.contains("} minot_Simple;"));
-    }
-
-    #[test]
     fn test_parse_and_generate_complex_struct() {
         let input = "
             struct Header {

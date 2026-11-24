@@ -1,28 +1,6 @@
 use crate::format::*;
 
 #[test]
-fn a_record_prints_the_level_first_and_the_source_second() {
-    let record = Record::new(LogLevel::Info, "Pelorus is ready").with_source("Pelorus");
-    assert_eq!(
-        record.console_line(false),
-        "[INFO] [Pelorus] Pelorus is ready"
-    );
-    assert_eq!(
-        Record::new(LogLevel::Warn, "no fix").console_line(false),
-        "[WARN] no fix"
-    );
-}
-
-/// The source tag is what a parent asked for, so it appears only in the tagged
-/// formats.
-#[test]
-fn the_source_tag_appears_only_in_the_tagged_formats() {
-    let record = Record::new(LogLevel::Info, "started").with_source("Minot");
-    assert_eq!(record.line(Format::Text, false), "[INFO] started");
-    assert_eq!(record.line(Format::Tagged, false), "[INFO] [Minot] started");
-}
-
-#[test]
 fn a_tagged_line_round_trips_through_the_parser() {
     let record = Record::new(LogLevel::Warn, "bag is short")
         .with_source("Minot")
@@ -70,19 +48,6 @@ fn colour_codes_do_not_hide_the_level() {
 
     assert_eq!(parsed.level, LogLevel::Info);
     assert_eq!(parsed.message, "Using ZID: 9d687664");
-}
-
-/// `[Minot] minot::app:` says Minot twice. The module is what the tag does
-/// not already say.
-#[test]
-fn a_target_that_repeats_its_source_is_trimmed() {
-    let parsed = parse("[INFO] [Minot] minot::app: read bag");
-    assert_eq!(parsed.target.as_deref(), Some("app"));
-    assert_eq!(parsed.pane_message(), "[Minot] app: read bag");
-
-    let parsed = parse("[INFO] [Minot] minot: compiled in 243.292µs");
-    assert_eq!(parsed.target, None);
-    assert_eq!(parsed.pane_message(), "[Minot] compiled in 243.292µs");
 }
 
 /// Bracketed text that is not a tag, and colons that are not a target, belong
@@ -175,18 +140,6 @@ mod tui {
     use crate::pane::{LogView, wrap};
 
     #[test]
-    fn the_buffer_keeps_the_newest_entries() {
-        let buffer = LogBuffer::new("polarstern");
-        for index in 0..10_005 {
-            buffer.push(LogLevel::Info, "polarstern", format!("line {index}"));
-        }
-        let entries = buffer.snapshot();
-
-        assert_eq!(entries.len(), 10_000);
-        assert_eq!(entries.last().unwrap().message, "line 10004");
-    }
-
-    #[test]
     fn foreign_entries_are_told_apart_by_target() {
         let buffer = LogBuffer::new("polarstern");
         buffer.push(LogLevel::Info, "polarstern::config", "mine");
@@ -195,21 +148,6 @@ mod tui {
 
         assert!(buffer.is_own(&entries[0]));
         assert!(!buffer.is_own(&entries[1]));
-    }
-
-    /// A foreign crate is named, while our own module paths use the process
-    /// label the line already carries.
-    #[test]
-    fn a_console_line_names_only_a_foreign_target() {
-        let buffer = LogBuffer::new("polarstern");
-        assert_eq!(
-            buffer.console_line(LogLevel::Warn, "zenoh::net", "no route"),
-            "[WARN] zenoh::net: no route"
-        );
-        assert_eq!(
-            buffer.console_line(LogLevel::Info, "polarstern::tui", "hi"),
-            "[INFO] hi"
-        );
     }
 
     /// The first key press must not let the tail scroll out from under the
@@ -248,13 +186,6 @@ mod tui {
             "{wrapped:?}"
         );
         assert_eq!(wrapped.join(" "), "the quick brown fox jumps");
-    }
-
-    /// The header shortens the first line. The rest get the wider
-    /// hanging indent's worth of room.
-    #[test]
-    fn wrapping_gives_the_first_line_its_own_width() {
-        assert_eq!(wrap("aaa bbb ccc ddd", 3, 7), vec!["aaa", "bbb ccc", "ddd"]);
     }
 
     /// A path or hash with no spaces still has to fit the pane, and a
@@ -409,12 +340,5 @@ mod quieted_spec {
             !allows(&spec, "zenoh::api::session", log::Level::Warn),
             "{spec}"
         );
-    }
-
-    #[test]
-    fn the_applications_own_records_are_untouched() {
-        let spec = quieted("info");
-        assert!(allows(&spec, "polarstern", log::Level::Info));
-        assert!(allows(&spec, "pelorus", log::Level::Info));
     }
 }

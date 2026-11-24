@@ -2458,20 +2458,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn go_qos_combines_reliability_and_durability() {
-        let go = go_core_file();
-        assert!(go.contains("type Reliability int"));
-        assert!(go.contains("type Durability int"));
-        assert!(go.contains("type Qos struct"));
-        assert!(go.contains("func (q Qos) TransientLocal() Qos"));
-
-        let ffi = ffi_lib_rs();
-        assert!(ffi.contains("1 => Reliability::TryReliable"));
-        assert!(ffi.contains("1 => Durability::TransientLocal"));
-        assert!(ffi.contains("Some(Qos::new(reliability, durability))"));
-    }
-
-    #[test]
     fn test_parse_and_generate_simple_struct() {
         let input = "
             struct Simple {

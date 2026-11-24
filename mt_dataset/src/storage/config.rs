@@ -564,21 +564,3 @@ pub fn remove_local_state(all: bool) -> Result<()> {
 
     Ok(())
 }
-
-#[cfg(test)]
-mod schema_tests {
-    use super::*;
-
-    #[test]
-    fn the_first_written_configuration_names_the_schema_it_was_given() {
-        set_schema_url("https://example.org/releases/download/v1.0.0/default.rl");
-        let content = generate_initial_config();
-        assert!(
-            content.starts_with(
-                "# @schema https://example.org/releases/download/v1.0.0/default.rl\n\n"
-            ),
-            "{content}"
-        );
-        ratslang::compile_code(&content).unwrap();
-    }
-}

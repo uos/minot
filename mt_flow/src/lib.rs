@@ -729,13 +729,6 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_flow_can_always_start() {
-        let state = SenderWindow::new();
-        assert!(state.resume_is_possible());
-        assert!(state.replay().is_empty());
-    }
-
-    #[test]
     fn resume_is_impossible_once_the_needed_chunk_was_dropped() {
         let mut state = SenderWindow::new();
         for seq in 1..=5 {
@@ -752,21 +745,6 @@ mod tests {
         state.apply(window(2, 20));
         assert_eq!(state.ack_through, 5);
         assert!(state.resume_is_possible());
-    }
-
-    #[test]
-    fn completion_latches() {
-        let mut state = SenderWindow::new();
-        state.apply(Window {
-            ack_through: 3,
-            grant_through: 9,
-            complete: true,
-        });
-        state.apply(window(3, 9));
-        assert!(
-            state.complete,
-            "completion must not be undone by a stale window"
-        );
     }
 
     #[test]

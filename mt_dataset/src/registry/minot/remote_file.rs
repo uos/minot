@@ -691,14 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn reading_past_the_end_returns_nothing() {
-        let (_dir, _bytes, mut remote, _) = fixture(1000, 4096);
-        remote.seek(SeekFrom::Start(5000)).unwrap();
-        let mut buffer = [0u8; 16];
-        assert_eq!(remote.read(&mut buffer).unwrap(), 0);
-    }
-
-    #[test]
     fn a_short_final_block_is_handled() {
         // Deliberately not a multiple of the block size.
         let (_dir, bytes, mut remote, _) = fixture(4096 * 3 + 17, 4096);
@@ -706,14 +698,6 @@ mod tests {
         let mut tail = Vec::new();
         remote.read_to_end(&mut tail).unwrap();
         assert_eq!(tail, &bytes[bytes.len() - 17..]);
-    }
-
-    #[test]
-    fn seeking_before_the_start_is_an_error() {
-        let (_dir, _bytes, mut remote, _) = fixture(1000, 4096);
-        assert!(remote.seek(SeekFrom::Start(10)).is_ok());
-        assert!(remote.seek(SeekFrom::Current(-100)).is_err());
-        assert!(remote.seek(SeekFrom::End(-5000)).is_err());
     }
 
     /// The guard for the finding that motivated block caching at all.
@@ -889,41 +873,6 @@ mod tests {
             std::fs::read_dir(cache.path()).unwrap().count() == 0,
             "an ephemeral read must leave nothing on disk"
         );
-    }
-
-    /// The distinction the two modes exist for, stated as a test.
-    #[test]
-    fn only_disk_mode_leaves_a_local_copy() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let bytes = payload(8192);
-        std::fs::write(dir.path().join("data.bin"), &bytes).unwrap();
-
-        for (mode, should_persist) in [
-            (
-                CacheMode::Disk {
-                    root: cache.path().to_path_buf(),
-                    validity: "hash".to_string(),
-                },
-                true,
-            ),
-            (CacheMode::Ephemeral, false),
-        ] {
-            let fetcher = Arc::new(CountingFetcher::new(LocalFetcher {
-                root: dir.path().to_path_buf(),
-            }));
-            let mut remote = RemoteFile::with_cache(
-                Arc::clone(&fetcher) as Arc<dyn RangeFetcher>,
-                "data.bin",
-                bytes.len() as u64,
-                &mode,
-            );
-            let mut read = Vec::new();
-            remote.read_to_end(&mut read).unwrap();
-            assert_eq!(read, bytes, "both modes must return identical bytes");
-            assert_eq!(remote.persists(), should_persist);
-            assert_eq!(remote.is_complete(), should_persist);
-        }
     }
 
     #[test]

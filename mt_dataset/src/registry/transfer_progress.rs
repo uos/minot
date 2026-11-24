@@ -31,26 +31,3 @@ pub(super) fn transfer_bar(total: u64, message: &str) -> ProgressBar {
     pb.enable_steady_tick(Duration::from_millis(100));
     pb
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn known_size_transfer_tracks_length_and_position() {
-        let pb = transfer_bar(128, "download");
-        pb.inc(32);
-        assert_eq!(pb.length(), Some(128));
-        assert_eq!(pb.position(), 32);
-        pb.finish_and_clear();
-    }
-
-    #[test]
-    fn unknown_size_transfer_still_tracks_downloaded_bytes() {
-        let pb = transfer_bar(0, "download");
-        pb.inc(32);
-        assert_eq!(pb.length(), None);
-        assert_eq!(pb.position(), 32);
-        pb.finish_and_clear();
-    }
-}

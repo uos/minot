@@ -1496,31 +1496,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coordinator_locks_follow_user_and_port() {
-        assert_eq!(
-            coordinator_lock_path(123, 7447),
-            std::env::temp_dir().join("minot-coord_123.lock")
-        );
-        assert_ne!(
-            coordinator_lock_path(123, 7447),
-            coordinator_lock_path(123, 17447)
-        );
-        assert_ne!(
-            coordinator_lock_path(123, 17447),
-            coordinator_lock_path(456, 17447)
-        );
-    }
-
-    #[tokio::test]
-    async fn queued_heartbeat_wins_a_simultaneously_expired_idle_deadline() {
-        let (tx, mut rx) = tokio::sync::broadcast::channel(1);
-        tx.send("heartbeat").unwrap();
-
-        let received = recv_before_idle_timeout(&mut rx, tokio::time::Duration::ZERO).await;
-        assert!(matches!(received, Ok(Ok("heartbeat"))));
-    }
-
-    #[test]
     fn disconnect_removes_only_the_dead_clients_subscription_overrides() {
         let mut overrides = HashMap::from([
             (

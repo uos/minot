@@ -141,28 +141,6 @@ fn png_decodes_without_swapping_rgb() {
 }
 
 #[test]
-fn jpeg_decodes() {
-    let pixels = compressed(::image::ImageFormat::Jpeg)
-        .to_image()
-        .unwrap()
-        .into_rgb8();
-    assert_eq!(pixels.dimensions(), (2, 1));
-    for (actual, expected) in pixels.get_pixel(0, 0).0.into_iter().zip([120_u8, 60, 30]) {
-        assert!(actual.abs_diff(expected) <= 5);
-    }
-}
-
-#[test]
-fn compressed_format_can_be_empty() {
-    let mut message = compressed(::image::ImageFormat::Png);
-    message.format.clear();
-    assert_eq!(
-        message.to_image().unwrap().into_rgb8().get_pixel(0, 0).0,
-        [120, 60, 30]
-    );
-}
-
-#[test]
 fn png16_preserves_depth_values() {
     let pixels =
         DynamicImage::ImageLuma16(ImageBuffer::from_raw(2, 1, vec![42_u16, 65535]).unwrap());

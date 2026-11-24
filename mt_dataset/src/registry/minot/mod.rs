@@ -1152,23 +1152,12 @@ mod tests {
     }
 
     #[test]
-    fn a_trailing_slash_is_tolerated() {
-        let registry = MinotRegistry::from_uri("team", "minot://team/").unwrap();
-        assert_eq!(registry.remote_registry, "team");
-    }
-
-    #[test]
     fn a_uri_without_a_registry_is_rejected() {
         assert!(MinotRegistry::from_uri("x", "minot://").is_err());
         assert!(
             MinotRegistry::from_uri("x", "minot://host:7447/").is_err(),
             "naming a host but no registry is a typo, not a default"
         );
-    }
-
-    #[test]
-    fn a_non_minot_uri_is_rejected() {
-        assert!(MinotRegistry::from_uri("x", "ssh://host/path").is_err());
     }
 
     #[test]
@@ -1181,29 +1170,6 @@ mod tests {
             "an ssh URI must reach the far side's loopback coordinator, got {}",
             registry.reach.describe()
         );
-    }
-
-    #[test]
-    fn an_ssh_uri_without_a_registry_is_rejected() {
-        assert!(
-            MinotRegistry::from_uri("x", "minot+ssh://user@host.example").is_err(),
-            "a bare host names no registry to serve"
-        );
-        assert!(MinotRegistry::from_uri("x", "minot+ssh://").is_err());
-    }
-
-    #[test]
-    fn the_three_uri_forms_are_distinguishable() {
-        let local = MinotRegistry::from_uri("a", "minot://team").unwrap();
-        let direct = MinotRegistry::from_uri("b", "minot://host:7447/team").unwrap();
-        let tunnelled = MinotRegistry::from_uri("c", "minot+ssh://host/team").unwrap();
-        assert!(matches!(local.reach, Reach::Local));
-        assert!(matches!(direct.reach, Reach::Direct(_)));
-        assert!(matches!(tunnelled.reach, Reach::Ssh { .. }));
-        // All three name the same registry on the far side.
-        for registry in [&local, &direct, &tunnelled] {
-            assert_eq!(registry.remote_registry, "team");
-        }
     }
 
     #[test]

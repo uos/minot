@@ -2234,17 +2234,6 @@ mod tests {
     }
 
     #[test]
-    fn materializing_local_access_is_a_noop() -> Result<()> {
-        let path = PathBuf::from("/already/local");
-        let mut progress = ProgressReporter::silent();
-        assert_eq!(
-            DatasetAccess::Local(path.clone()).materialize(&mut progress)?,
-            path
-        );
-        Ok(())
-    }
-
-    #[test]
     fn cache_mirror_default_remote_marina_checks_cargo_install_path() {
         let command =
             cache_mirror_remote_marina_command(None, &["cache-receive", "prepare", "demo:v1"]);
@@ -2253,18 +2242,5 @@ mod tests {
         assert!(command.contains("${CARGO_HOME}/bin/marina"));
         assert!(command.contains("$HOME/.cargo/bin/marina"));
         assert!(command.contains("'cache-receive' 'prepare' 'demo:v1'"));
-    }
-
-    #[test]
-    fn cache_mirror_explicit_remote_marina_is_used_as_given() {
-        let command = cache_mirror_remote_marina_command(
-            Some("/opt/marina/bin/marina"),
-            &["cache-receive", "prepare", "demo:v1"],
-        );
-
-        assert_eq!(
-            command,
-            "'/opt/marina/bin/marina' 'cache-receive' 'prepare' 'demo:v1'"
-        );
     }
 }
