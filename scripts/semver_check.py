@@ -109,12 +109,16 @@ def library_crates(root):
             yield package["name"], manifest.as_posix()
 
 
-def check(root, name, baseline):
+def check(root, name, baseline, version):
     """Run cargo-semver-checks for one crate and return the level it requires.
 
     It checks with all features first. Some features build only with system
     software, like a sourced ROS installation. If that build fails, the check
-    falls back to the crate's default features and says so."""
+    falls back to the crate's default features and says so.
+
+    The release to compare with builds outside its lockfile, so a dependency
+    that published an incompatible update can break it for good. Then there is
+    nothing to compare with, and the check warns and passes."""
     for features in ([], ["--default-features"]):
         output = run(
             "cargo", "semver-checks", "check-release", "--package", name,
@@ -126,6 +130,12 @@ def check(root, name, baseline):
             break
         if not features:
             log("    all features failed to build, checking default features only")
+    if not summary and f"failed to build rustdoc for crate {name} v{version}" in text:
+        log(
+            f"    WARNING: {name} {version} no longer builds, so its API cannot be compared. "
+            "Check the API changes by hand."
+        )
+        return "patch"
     if not summary:
         missing = re.search(r"failed to select a version for the requirement `([^`]+)`", text)
         if missing:
@@ -164,15 +174,17 @@ def main():
         if published:
             baseline = ["--baseline-version", published]
             source = f"crates.io {published}"
+            version = published
             releases.append(published)
         elif tag and run("git", "cat-file", "-e", f"v{tag}:{manifest}", cwd=root).returncode == 0:
             baseline = ["--baseline-rev", f"v{tag}"]
             source = f"tag v{tag}"
+            version = tag
         else:
             log(f"{name}: no earlier release, skipped")
             continue
         log(f"{name}: checking against {source}")
-        required = check(root, name, baseline)
+        required = check(root, name, baseline, version)
         log(f"{name}: {required}")
         level = max(level, required, key=LEVELS.index)
 
