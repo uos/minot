@@ -110,13 +110,12 @@ fn peer_worker() {
         );
         drop(publisher);
         drop(subscriber);
-        node.shutdown_token().cancel();
+        // Peers still sending to this one count it as served once it leaves
+        // on purpose.
+        node.close().await;
         if let Some(tf_node) = &_tf_node {
-            tf_node.shutdown_token().cancel();
+            tf_node.close().await;
         }
-        // Let the asynchronous session-close tasks finish before the worker's
-        // Tokio runtime is destroyed.
-        tokio::time::sleep(Duration::from_millis(200)).await;
     });
 }
 struct Workers(Vec<Child>);

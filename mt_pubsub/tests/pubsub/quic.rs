@@ -6,19 +6,35 @@ fn free_endpoint() -> String {
     let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
     format!("quic/{}", listener.local_addr().unwrap())
 }
+/// A node from `config` that listens on a free port. Another test can take
+/// the port between picking and binding it, and the node then takes another.
+async fn listening(config: impl Fn(String) -> NodeConfig) -> (Node, String) {
+    loop {
+        let endpoint = free_endpoint();
+        match Node::create(config(endpoint.clone())).await {
+            Ok(node) => return (node, endpoint),
+            Err(error) if in_use(&error) => continue,
+            Err(error) => panic!("{error:#}"),
+        }
+    }
+}
+fn in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
 async fn seed() -> (Node, String) {
-    let endpoint = free_endpoint();
-    let node = Node::create(
+    listening(|endpoint| {
         NodeConfig::new("seed")
             .peer_transport(PeerTransport::Quic)
             .mode(Qos::BestEffort)
             .local_only(true)
-            .listen_endpoint(endpoint.clone())
-            .peer_endpoints(vec![]),
-    )
+            .listen_endpoint(endpoint)
+            .peer_endpoints(vec![])
+    })
     .await
-    .unwrap();
-    (node, endpoint)
 }
 async fn peer(name: &str, endpoint: &str) -> Node {
     Node::create(
@@ -42,17 +58,15 @@ async fn receive<T: mt_sea::Sendable>(subscriber: &mut mt_pubsub::Subscriber<T>)
 async fn bootstrap_peers_may_be_host_names_or_the_node_itself() {
     let (seed, endpoint) = seed().await;
     let port = endpoint.rsplit(':').next().unwrap();
-    let own = free_endpoint();
-    let node = Node::create(
+    let (node, _) = listening(|own| {
         NodeConfig::new("named")
             .peer_transport(PeerTransport::Quic)
             .mode(Qos::BestEffort)
             .local_only(true)
             .listen_endpoint(own.clone())
-            .peer_endpoints(vec![format!("quic/localhost:{port}"), own]),
-    )
-    .await
-    .unwrap();
+            .peer_endpoints(vec![format!("quic/localhost:{port}"), own])
+    })
+    .await;
     let mut sub = seed
         .create_subscriber::<String>("/peer/named".to_owned(), 16, Qos::TryReliable)
         .await

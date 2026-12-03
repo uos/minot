@@ -7,8 +7,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 N=${1:-20}
 
-cargo test -p mt_pubsub --lib
-cargo test -p mt_pubsub --test quic --test peer --no-run
+cargo test -p mt_pubsub --features shm --lib
+cargo test -p mt_pubsub --features shm --test pubsub --no-run
 
 repeat() {
     local name=$1
@@ -23,8 +23,11 @@ repeat() {
     echo "$name: $N of $N runs passed"
 }
 
-repeat "quic, plain" cargo test -p mt_pubsub --test quic
-MINOT_QUIC_ENCRYPT=1 repeat "quic, encrypted" cargo test -p mt_pubsub --test quic
-MINOT_SHM_DISABLED=1 repeat "quic, no shared memory" cargo test -p mt_pubsub --test quic -- --skip shared_memory
-MINOT_PEER_TRANSPORT=zenoh repeat "zenoh" cargo test -p mt_pubsub --test peer
-repeat "quic, default" cargo test -p mt_pubsub --test peer
+tests() {
+    cargo test -p mt_pubsub --features shm --test pubsub "$@"
+}
+
+repeat "quic" tests
+MINOT_QUIC_ENCRYPT=1 repeat "quic, encrypted" tests
+MINOT_SHM_DISABLED=1 repeat "quic, no shared memory" tests -- --skip shared_memory
+MINOT_PEER_TRANSPORT=zenoh repeat "zenoh" tests
