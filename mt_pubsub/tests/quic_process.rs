@@ -110,7 +110,14 @@ async fn a_paused_reader_process_is_waited_for_and_a_killed_one_ends_the_writer(
     // Losing the process of a reliable node ends the writer.
     worker.0.kill().unwrap();
     worker.0.wait().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), writer.shutdown_token().cancelled())
+    // Linux reports the exit of a process on this machine. Elsewhere the
+    // writer hears nothing from the reader for a lease.
+    let notice = if cfg!(target_os = "linux") {
+        Duration::from_secs(5)
+    } else {
+        mt_sea::Timing::default().peer_lease() + Duration::from_secs(5)
+    };
+    tokio::time::timeout(notice, writer.shutdown_token().cancelled())
         .await
         .expect("the writer notices the killed reader process");
     assert!(publisher.publish(&"gone".into()).await.is_err());

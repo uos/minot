@@ -394,7 +394,9 @@ pub struct PeerNode {
     pub(crate) connection: Arc<mt_sea::ConnectionState>,
     domain: u16,
     timeout: std::time::Duration,
-    _alive: zenoh::liveliness::LivelinessToken,
+    /// The node's token. A node closed on purpose withdraws it before its
+    /// session closes.
+    alive: Mutex<Option<zenoh::liveliness::LivelinessToken>>,
     /// Readers anywhere that ended on purpose, see [`left_key`].
     departures: Arc<Departures<String>>,
     _departures: zenoh::pubsub::Subscriber<()>,
@@ -641,7 +643,7 @@ impl PeerNode {
             connection,
             domain,
             timeout: config.node_options().timing.registration_timeout(),
-            _alive: alive,
+            alive: Mutex::new(Some(alive)),
             departures,
             _departures: departed,
             _readers: readers,
@@ -663,6 +665,10 @@ impl PeerNode {
     }
     /// Shut down on purpose and wait until the session is closed.
     pub(crate) async fn close(&self) {
+        // A link that comes up while the session closes keeps the transport
+        // to a peer open, and the peer then keeps the tokens of this node.
+        // The withdrawn token reaches the peer before that.
+        drop(self.alive.lock().unwrap().take());
         self.closing.cancel();
         self.shutdown.cancel();
         self.closed.cancelled().await;
