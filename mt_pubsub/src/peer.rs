@@ -214,6 +214,10 @@ struct LinkState {
     streamed: HashMap<String, Vec<String>>,
     /// Losses of the first streamed link, by Zenoh id of the peer.
     lost: HashMap<String, u64>,
+    /// Number of datagram links by Zenoh id of the peer.
+    datagram: HashMap<String, usize>,
+    /// Links that went, of any kind.
+    removals: u64,
 }
 impl Links {
     fn added(&self, zid: String, link: String) {
@@ -237,7 +241,26 @@ impl Links {
         if first {
             *state.lost.entry(zid).or_default() += 1;
         }
+        state.removals += 1;
         self.changed.notify_waiters();
+    }
+    fn datagram_added(&self, zid: String) {
+        *self.state.lock().unwrap().datagram.entry(zid).or_default() += 1;
+        self.changed.notify_waiters();
+    }
+    fn datagram_removed(&self, zid: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(count) = state.datagram.get_mut(zid) {
+            *count -= 1;
+            if *count == 0 {
+                state.datagram.remove(zid);
+            }
+        }
+        state.removals += 1;
+        self.changed.notify_waiters();
+    }
+    fn removals(&self) -> u64 {
+        self.state.lock().unwrap().removals
     }
     fn lost(&self) -> HashMap<String, u64> {
         self.state.lock().unwrap().lost.clone()
@@ -255,12 +278,15 @@ impl Links {
             state.lost.get(zid).copied().unwrap_or(0) > before.get(zid).copied().unwrap_or(0)
         })
     }
-    /// Whether the node of each of `readers` has a streamed link.
-    fn streamed<'a>(&self, readers: impl IntoIterator<Item = &'a String>) -> bool {
+    /// Whether the node of each of `readers` has a link that carries its
+    /// reliable traffic. With UDP links next to the streamed ones, only a
+    /// streamed link does.
+    fn reach<'a>(&self, readers: impl IntoIterator<Item = &'a String>) -> bool {
         let state = self.state.lock().unwrap();
-        readers
-            .into_iter()
-            .all(|reader| state.streamed.contains_key(reader_zid(reader)))
+        readers.into_iter().all(|reader| {
+            let zid = reader_zid(reader);
+            state.streamed.contains_key(zid) || !self.with_udp && state.datagram.contains_key(zid)
+        })
     }
 }
 /// Tell every node of the domain to shut down.
@@ -553,14 +579,17 @@ impl PeerNode {
                     link.src(),
                     link.dst()
                 );
+                let zid = link.zid().to_string();
                 if link.is_streamed() {
-                    let (zid, id) = (
-                        link.zid().to_string(),
-                        format!("{} {}", link.src(), link.dst()),
-                    );
+                    let id = format!("{} {}", link.src(), link.dst());
                     match event.kind() {
                         SampleKind::Put => record.added(zid, id),
                         SampleKind::Delete => record.removed(zid, &id),
+                    }
+                } else {
+                    match event.kind() {
+                        SampleKind::Put => record.datagram_added(zid),
+                        SampleKind::Delete => record.datagram_removed(&zid),
                     }
                 }
             })
@@ -682,6 +711,10 @@ struct PublisherState {
     /// and holds the send buffer for reuse.
     serial: tokio::sync::Mutex<Option<AlignedVec>>,
     retained: Arc<Mutex<Option<ZBytes>>>,
+    /// Readers whose queryable this node knows, and the number of link
+    /// removals when they were found. A link that goes takes the queryables
+    /// of its peer along.
+    reachable: Mutex<(u64, HashSet<String>)>,
 }
 impl Drop for PublisherState {
     fn drop(&mut self) {
@@ -791,6 +824,7 @@ impl<T: Sendable> PeerPublisher<T> {
                 sequence: AtomicU64::new(0),
                 serial: tokio::sync::Mutex::new(None),
                 retained,
+                reachable: Mutex::default(),
             }),
             _type: PhantomData,
         })
@@ -890,116 +924,186 @@ impl<T: Sendable> PeerPublisher<T> {
         }
         // One query reaches all readers. With BestEffort readers about, each
         // of the others gets a query of its own instead.
-        let selectors = if lossy.is_empty() {
+        let mut selectors = if lossy.is_empty() {
             vec![format!("{}/readers/*", state.key)]
         } else {
             expected.iter().cloned().collect()
         };
         let links = &state.node.links;
-        if links.with_udp {
-            // Zenoh sends reliable traffic over a UDP link while a peer has no
-            // other, and a lost message is never resent. The sample waits for
-            // a streamed link to every remote reader that has not left.
-            let own = state.node.session.zid().to_string();
-            let departures = &state.node.departures;
-            let linked = async {
-                loop {
-                    let changed = links.changed.notified();
-                    tokio::pin!(changed);
-                    changed.as_mut().enable();
-                    if links.streamed(expected.iter().filter(|reader| {
-                        reader_zid(reader) != own && !departures.has_left(*reader)
-                    })) {
-                        break;
-                    }
-                    changed.await;
-                }
-            };
-            tokio::select! {
-                _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
-                () = without_deadline(linked, &state.key, state.node.timeout) => {}
+        let departures = &state.node.departures;
+        let mut pending = expected;
+        loop {
+            reach(state, &pending).await?;
+            // Reliable waits for its subscribers as long as they are alive. A
+            // slow subscriber is alive. Zenoh ends a query once every reader
+            // replied, dropped its queryable, or lost its link.
+            let links_before = links.lost();
+            let mut queries = Vec::with_capacity(selectors.len());
+            for selector in &selectors {
+                // Replies that come after the last expected one go nowhere.
+                let (reply, replies) = tokio::sync::mpsc::unbounded_channel();
+                state
+                    .node
+                    .session
+                    .get(selector)
+                    .payload(bytes.clone())
+                    .target(QueryTarget::All)
+                    .consolidation(ConsolidationMode::None)
+                    .timeout(NO_DEADLINE)
+                    .callback(move |answer| {
+                        let _ = reply.send(answer);
+                    })
+                    .await
+                    .map_err(ze)?;
+                queries.push(replies);
             }
+            let collect = async {
+                let mut acknowledged = HashSet::new();
+                let mut lost_link = false;
+                'queries: for replies in &mut queries {
+                    while !pending.is_subset(&acknowledged) {
+                        let lost = links.changed.notified();
+                        tokio::pin!(lost);
+                        lost.as_mut().enable();
+                        // A reader whose node lost a reliable link does not
+                        // answer, as what the link carried is gone.
+                        let waiting = pending.difference(&acknowledged);
+                        if links.lost_since(&links_before, waiting) {
+                            log::debug!("Reliable sample on {} lost a link to a reader", state.key);
+                            lost_link = true;
+                            break 'queries;
+                        }
+                        tokio::select! {
+                            reply = replies.recv() => {
+                                let Some(reply) = reply else { break };
+                                match reply.result() {
+                                    Ok(sample) => {
+                                        acknowledged.insert(sample.key_expr().to_string());
+                                    }
+                                    Err(error) => log::debug!(
+                                        "Reliable sample on {} got an error reply: {}",
+                                        state.key,
+                                        error.payload().try_to_string().unwrap_or_default()
+                                    ),
+                                }
+                            }
+                            _ = &mut lost => {}
+                        }
+                    }
+                }
+                (acknowledged, lost_link)
+            };
+            let (acknowledged, lost_link) = tokio::select! {
+                _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
+                collected = without_deadline(collect, &state.key, state.node.timeout) => collected,
+            };
+            // A reader without an acknowledgement that announced it left ended
+            // on purpose and counts as served.
+            pending.retain(|reader| !acknowledged.contains(reader) && !departures.has_left(reader));
+            if pending.is_empty() {
+                return Ok(());
+            }
+            if !lost_link {
+                log::debug!(
+                    "Reliable sample on {}: acknowledged {acknowledged:?}, missing {pending:?}",
+                    state.key
+                );
+                let message = format!(
+                    "Reliable delivery missing {} subscriber acknowledgements",
+                    pending.len()
+                );
+                state.node.fail(&message).await;
+                bail!(message);
+            }
+            // The sample went with a link, and its readers are still there.
+            // They get it again once a link reaches them. A reader drops a
+            // sample it has and acknowledges it again.
+            selectors = pending.iter().cloned().collect();
         }
-        // Reliable waits for its subscribers as long as they are alive. A slow
-        // subscriber is alive. Zenoh ends a query once every reader replied,
-        // dropped its queryable, or lost its link.
-        let links_before = links.lost();
-        let mut queries = Vec::with_capacity(selectors.len());
-        for selector in selectors {
-            // Replies that come after the last expected one go nowhere.
-            let (reply, replies) = tokio::sync::mpsc::unbounded_channel();
-            state
+    }
+}
+
+/// Wait until a link carries reliable traffic to every remote reader of
+/// `readers` that has not left, and its queryable is known.
+async fn reach(state: &PublisherState, readers: &HashSet<String>) -> Result<()> {
+    let links = &state.node.links;
+    let own = state.node.session.zid().to_string();
+    let departures = &state.node.departures;
+    // A peer learns the readers of another peer through any peer, but a
+    // query reaches only the readers of peers it has a link to. Zenoh also
+    // sends reliable traffic over a UDP link while a peer has no other, and a
+    // lost message is never resent.
+    let linked = async {
+        loop {
+            let changed = links.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if links.reach(
+                readers
+                    .iter()
+                    .filter(|reader| reader_zid(reader) != own && !departures.has_left(*reader)),
+            ) {
+                break;
+            }
+            changed.await;
+        }
+    };
+    tokio::select! {
+        _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
+        () = without_deadline(linked, &state.key, state.node.timeout) => {}
+    }
+    // The token of a reader can come before its queryable, and a query
+    // reaches only the queryables this node knows.
+    let removals = links.removals();
+    let unknown: Vec<String> = {
+        let mut reachable = state.reachable.lock().unwrap();
+        if reachable.0 != removals {
+            *reachable = (removals, HashSet::new());
+        }
+        readers
+            .iter()
+            .filter(|reader| reader_zid(reader) != own && !reachable.1.contains(*reader))
+            .cloned()
+            .collect()
+    };
+    for reader in unknown {
+        let known = async {
+            let querier = state
                 .node
                 .session
-                .get(selector)
-                .payload(bytes.clone())
-                .target(QueryTarget::All)
-                .consolidation(ConsolidationMode::None)
-                .timeout(NO_DEADLINE)
-                .callback(move |answer| {
-                    let _ = reply.send(answer);
-                })
+                .declare_querier(reader.clone())
                 .await
                 .map_err(ze)?;
-            queries.push(replies);
-        }
-        let collect = async {
-            let mut acknowledged = HashSet::new();
-            'queries: for replies in &mut queries {
-                while !expected.is_subset(&acknowledged) {
-                    let lost = links.changed.notified();
-                    tokio::pin!(lost);
-                    lost.as_mut().enable();
-                    // A reader whose node lost a reliable link does not
-                    // answer, as what the link carried is gone.
-                    let waiting = expected.difference(&acknowledged);
-                    if links.lost_since(&links_before, waiting) {
-                        log::debug!("Reliable sample on {} lost a link to a reader", state.key);
-                        break 'queries;
-                    }
-                    tokio::select! {
-                        reply = replies.recv() => {
-                            let Some(reply) = reply else { break };
-                            match reply.result() {
-                                Ok(sample) => {
-                                    acknowledged.insert(sample.key_expr().to_string());
-                                }
-                                Err(error) => log::debug!(
-                                    "Reliable sample on {} got an error reply: {}",
-                                    state.key,
-                                    error.payload().try_to_string().unwrap_or_default()
-                                ),
-                            }
+            let matching = querier.matching_listener().await.map_err(ze)?;
+            loop {
+                let changed = links.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if departures.has_left(&reader) {
+                    return Ok(false);
+                }
+                if querier.matching_status().await.map_err(ze)?.matching() {
+                    return Ok(true);
+                }
+                tokio::select! {
+                    status = matching.recv_async() => {
+                        if status.is_err() {
+                            return Ok(false);
                         }
-                        _ = &mut lost => {}
                     }
+                    _ = &mut changed => {}
                 }
             }
-            acknowledged
         };
-        let acknowledged = tokio::select! {
+        let known: Result<bool> = tokio::select! {
             _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
-            acknowledged = without_deadline(collect, &state.key, state.node.timeout) => acknowledged,
+            known = without_deadline(known, &state.key, state.node.timeout) => known,
         };
-        // A reader without an acknowledgement that announced it left ended
-        // on purpose and counts as served.
-        let departures = &state.node.departures;
-        let missing = expected
-            .difference(&acknowledged)
-            .filter(|reader| !departures.has_left(*reader))
-            .count();
-        if missing > 0 {
-            log::debug!(
-                "Reliable sample on {}: expected {expected:?}, acknowledged {acknowledged:?}",
-                state.key
-            );
-            let message =
-                format!("Reliable delivery missing {missing} subscriber acknowledgements");
-            state.node.fail(&message).await;
-            bail!(message);
+        if known? {
+            state.reachable.lock().unwrap().1.insert(reader);
         }
-        Ok(())
     }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -1270,18 +1374,34 @@ mod tests {
 
     #[test]
     fn only_losing_the_first_streamed_link_loses_reliable_traffic() {
-        let links = Links::default();
+        let links = Links {
+            with_udp: true,
+            ..Links::default()
+        };
         let reader = "minot/0/pubsub/v1/topics/a/b/readers/peer_1".to_owned();
-        assert!(!links.streamed([&reader]));
+        assert!(!links.reach([&reader]));
+        links.datagram_added("peer".into());
+        assert!(!links.reach([&reader]));
         links.added("peer".into(), "first".into());
         links.added("peer".into(), "duplicate".into());
-        assert!(links.streamed([&reader]));
+        assert!(links.reach([&reader]));
         let before = links.lost();
         links.removed("peer".into(), "duplicate");
         assert!(!links.lost_since(&before, [&reader]));
         links.removed("peer".into(), "first");
         assert!(links.lost_since(&before, [&reader]));
-        assert!(!links.streamed([&reader]));
+        assert!(!links.reach([&reader]));
+    }
+
+    #[test]
+    fn without_udp_endpoints_any_link_reaches_a_reader() {
+        let links = Links::default();
+        let reader = "minot/0/pubsub/v1/topics/a/b/readers/peer_1".to_owned();
+        assert!(!links.reach([&reader]));
+        links.datagram_added("peer".into());
+        assert!(links.reach([&reader]));
+        links.datagram_removed("peer");
+        assert!(!links.reach([&reader]));
     }
 
     #[test]

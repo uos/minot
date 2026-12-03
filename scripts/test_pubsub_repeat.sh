@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 N=${1:-20}
 
 cargo test -p mt_pubsub --features shm --lib
-cargo test -p mt_pubsub --features shm --test pubsub --test auto_start --no-run
+cargo test -p mt_pubsub --features shm --test pubsub --test auto_start --test peer_startup --test quic_process --no-run
 
 repeat() {
     local name=$1
@@ -24,7 +24,7 @@ repeat() {
 }
 
 tests() {
-    cargo test -p mt_pubsub --features shm --test pubsub --test auto_start "$@"
+    cargo test -p mt_pubsub --features shm --test pubsub --test auto_start --test peer_startup --test quic_process "$@"
 }
 
 repeat "quic" tests

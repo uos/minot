@@ -1,4 +1,6 @@
 //! Reliable delivery to a subscriber in another process on this machine.
+//! The test has a binary of its own. Nodes of other tests listen on ports
+//! the system picks, and one of them can take the port this test picked.
 #![cfg(unix)]
 use mt_pubsub::{Node, NodeConfig, PeerTransport, Qos};
 use std::{
@@ -64,11 +66,7 @@ async fn a_paused_reader_process_is_waited_for_and_a_killed_one_ends_the_writer(
     };
     let mut worker = Worker(
         Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "quic_process::reliable_reader_worker",
-                "--nocapture",
-            ])
+            .args(["--exact", "reliable_reader_worker", "--nocapture"])
             .env("MINOT_TEST_READER_ENDPOINT", &endpoint)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())

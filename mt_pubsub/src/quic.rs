@@ -277,6 +277,10 @@ struct Peer {
     mode: u8,
     control: mpsc::UnboundedSender<Control>,
     decls: HashMap<String, Decl>,
+    /// Declarations kept from the connection this one replaced. The peer
+    /// declares everything again on a new connection, and then sends its
+    /// peers. One it did not declare again by then is gone.
+    provisional: HashSet<String>,
     /// Set for a peer on this host.
     shm: Option<Arc<shm::Link>>,
 }
@@ -319,6 +323,9 @@ struct State {
     awaited: HashSet<u64>,
     /// Writers and readers of this node, by endpoint identifier.
     decls: HashMap<String, Decl>,
+    /// Declarations of peers that closed their connection as a duplicate,
+    /// for the connection that replaces it.
+    superseded: HashMap<u64, HashMap<String, Decl>>,
     /// Subscribers of this node, by topic key hash.
     sinks: HashMap<u64, Vec<Sink>>,
     /// Last sample of every transient-local writer of this node.
@@ -684,6 +691,13 @@ impl Inner {
                 }
                 old.conn.close(1u32.into(), b"duplicate");
             }
+            // Samples keep reaching the peer's readers while it declares
+            // them again on this connection.
+            let carried = match state.peers.get(&remote) {
+                Some(old) => old.decls.clone(),
+                None => state.superseded.remove(&remote).unwrap_or_default(),
+            };
+            state.superseded.remove(&remote);
             for (endpoint, decl) in &state.decls {
                 let _ = queue.send(Control::Declare {
                     endpoint: endpoint.clone(),
@@ -711,7 +725,8 @@ impl Inner {
                     dialer,
                     mode,
                     control: queue,
-                    decls: HashMap::new(),
+                    provisional: carried.keys().cloned().collect(),
+                    decls: carried,
                     shm: None,
                 },
             );
@@ -846,7 +861,18 @@ impl Inner {
             conn.close_reason(),
             Some(quinn::ConnectionError::ApplicationClosed(close)) if &close.reason[..] == b"duplicate"
         );
-        if let Some(peer) = lost.filter(|_| !superseded) {
+        let lost = match lost {
+            Some(peer) if superseded => {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .superseded
+                    .insert(remote, peer.decls);
+                None
+            }
+            lost => lost,
+        };
+        if let Some(peer) = lost {
             log::debug!("QUIC peer {remote:016x} lost: {:?}", conn.close_reason());
             // A peer that leaves without a departure crashed. A subscriber of
             // it that expects reliable delivery fails this node's Reliable
@@ -957,7 +983,27 @@ impl Inner {
                 self.departures.left(remote);
                 close(conn, 0, b"leaving");
             }
-            Control::Peers(peers) => self.learn_all(peers, conn.remote_address()),
+            Control::Peers(peers) => {
+                {
+                    let mut state = self.state.lock().unwrap();
+                    let stale: Vec<(String, Decl)> = match state.peers.get_mut(&remote) {
+                        Some(peer) if peer.conn.stable_id() == conn.stable_id() => {
+                            let provisional = std::mem::take(&mut peer.provisional);
+                            provisional
+                                .into_iter()
+                                .filter_map(|endpoint| {
+                                    peer.decls.remove(&endpoint).map(|decl| (endpoint, decl))
+                                })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    for (endpoint, decl) in &stale {
+                        forget(&state, endpoint, decl);
+                    }
+                }
+                self.learn_all(peers, conn.remote_address());
+            }
             Control::Torpedo(message) => {
                 log::warn!("pub/sub peer failed: {message}");
                 self.shutdown.cancel();
@@ -984,6 +1030,7 @@ impl Inner {
                 if peer.conn.stable_id() != conn.stable_id() {
                     return;
                 }
+                peer.provisional.remove(&endpoint);
                 peer.decls.insert(
                     endpoint,
                     Decl {

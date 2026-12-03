@@ -98,8 +98,9 @@ impl From<&ArchivedPresence> for Presence {
     }
 }
 
-/// The machine's boot and the PID namespace of this process, hashed. Zero
-/// where either is unknown, which makes every other process remote.
+/// The machine's boot and the PID namespace of this process, hashed. macOS
+/// has no PID namespaces, so there it is the boot session alone. Zero where
+/// it is unknown, which makes every other process remote.
 fn host_identity() -> u64 {
     #[cfg(target_os = "linux")]
     {
@@ -110,10 +111,29 @@ fn host_identity() -> u64 {
             return fnv1a(identity.as_bytes()).max(1);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let mut session = [0u8; 64];
+        let mut len = session.len();
+        // SAFETY: the name is a C string, and the kernel writes at most `len`
+        // bytes into `session` and stores the length it wrote in `len`.
+        let read = unsafe {
+            libc::sysctlbyname(
+                c"kern.bootsessionuuid".as_ptr(),
+                session.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if read == 0 && len > 0 {
+            return fnv1a(&session[..len]).max(1);
+        }
+    }
     0
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)

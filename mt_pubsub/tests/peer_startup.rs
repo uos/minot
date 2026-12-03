@@ -1,4 +1,6 @@
 //! Separate processes and separate temporary filesystems model container starts.
+//! The tests have a binary of their own. Nodes of other tests listen on ports
+//! the system picks, and one of them can take the port a test here picked.
 use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -153,7 +155,7 @@ fn concurrent_startup(swarm: bool) {
         std::fs::create_dir(&temporary).unwrap();
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
-            .args(["--exact", "peer_startup::peer_worker", "--nocapture"])
+            .args(["--exact", "peer_worker", "--nocapture"])
             .env("MINOT_TEST_PEER_DIR", &directory)
             .env("MINOT_TEST_PEER_INDEX", index.to_string())
             .env("MINOT_TEST_PEER_ENDPOINT", format!("tcp/{address}"))
