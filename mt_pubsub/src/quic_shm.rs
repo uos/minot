@@ -187,21 +187,28 @@ mod unix {
     }
 
     /// One sample's memory object, created when the first same-host
-    /// subscriber needs it.
-    pub(crate) struct Lazy<'a> {
-        bytes: &'a [u8],
-        made: Option<Option<Arc<File>>>,
+    /// subscriber needs it. Clones share it.
+    #[derive(Clone)]
+    pub(crate) struct Lazy {
+        bytes: Bytes,
+        made: Arc<std::sync::OnceLock<Option<Arc<File>>>>,
     }
-    impl<'a> Lazy<'a> {
-        pub(crate) fn new(bytes: &'a [u8]) -> Self {
-            Self { bytes, made: None }
+    impl Lazy {
+        pub(crate) fn new(bytes: Bytes) -> Self {
+            Self {
+                bytes,
+                made: Arc::default(),
+            }
+        }
+        pub(crate) fn bytes(&self) -> &Bytes {
+            &self.bytes
         }
         /// The memory object and the sample's length. The object itself may
         /// be longer: macOS rounds it up to whole pages.
-        fn get(&mut self) -> io::Result<(&Arc<File>, usize)> {
-            let bytes = self.bytes;
+        fn get(&self) -> io::Result<(&Arc<File>, usize)> {
+            let bytes = &self.bytes[..];
             self.made
-                .get_or_insert_with(|| {
+                .get_or_init(|| {
                     let worth = super::worth_sharing(bytes.len());
                     let file = worth.then(|| anonymous().and_then(|fd| fill(fd, bytes)))?;
                     file.inspect_err(|error| log::debug!("no shared memory for sample: {error}"))
@@ -303,13 +310,13 @@ mod unix {
         }
 
         /// Pass a best-effort sample. `WouldBlock`: the subscriber is behind.
-        pub(crate) fn lossy(&self, hash: u64, sample: &mut Lazy) -> io::Result<()> {
+        pub(crate) fn lossy(&self, hash: u64, sample: &Lazy) -> io::Result<()> {
             self.try_send(LOSSY, 0, hash, sample.get()?)
         }
 
         /// Pass an ordered sample; the returned token goes to the peer on the
         /// publisher's QUIC stream, where the peer picks the sample up in turn.
-        pub(crate) async fn ordered(&self, hash: u64, sample: &mut Lazy<'_>) -> io::Result<u64> {
+        pub(crate) async fn ordered(&self, hash: u64, sample: &Lazy) -> io::Result<u64> {
             // Counted for the whole process, not per link: a link that
             // replaces one to the same peer must not reuse the tokens of
             // samples that still wait at the peer's hub.
@@ -591,10 +598,14 @@ mod none {
     use std::{io, sync::Arc, time::Duration};
     use tokio_util::sync::CancellationToken;
 
-    pub(crate) struct Lazy<'a>(&'a [u8]);
-    impl<'a> Lazy<'a> {
-        pub(crate) fn new(bytes: &'a [u8]) -> Self {
+    #[derive(Clone)]
+    pub(crate) struct Lazy(Bytes);
+    impl Lazy {
+        pub(crate) fn new(bytes: Bytes) -> Self {
             Self(bytes)
+        }
+        pub(crate) fn bytes(&self) -> &Bytes {
+            &self.0
         }
     }
     #[derive(Debug)]
@@ -603,10 +614,10 @@ mod none {
         pub(crate) async fn connect(_: &str, _: u64) -> Option<Arc<Self>> {
             None
         }
-        pub(crate) fn lossy(&self, _: u64, _: &mut Lazy) -> io::Result<()> {
+        pub(crate) fn lossy(&self, _: u64, _: &Lazy) -> io::Result<()> {
             Err(io::ErrorKind::Unsupported.into())
         }
-        pub(crate) async fn ordered(&self, _: u64, _: &mut Lazy<'_>) -> io::Result<u64> {
+        pub(crate) async fn ordered(&self, _: u64, _: &Lazy) -> io::Result<u64> {
             Err(io::ErrorKind::Unsupported.into())
         }
     }

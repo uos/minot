@@ -31,6 +31,9 @@ pub const REGISTRATION_TIMEOUT_MS: u64 = 2000;
 /// [peer-heartbeat] Consecutive ping failures before declaring a peer dead.
 pub const PEER_DEAD_THRESHOLD: u32 = 3;
 
+/// [peer-lease] How long a pub/sub peer stays silent before it counts as gone.
+pub const PEER_LEASE_MS: u64 = 10_000;
+
 /// Policy shared by every node.
 ///
 /// Carried as one value so adding a knob later does not churn every call site.
@@ -298,6 +301,9 @@ pub struct Timing {
     pub registration_timeout_ms: u64,
     /// Consecutive peer ping failures before declaring that peer dead.
     pub peer_dead_threshold: u32,
+    /// How long a peer of a pub/sub peer node stays silent before it
+    /// counts as gone. A Reliable delivery to a peer that is gone fails.
+    pub peer_lease_ms: u64,
 }
 
 impl Default for Timing {
@@ -308,6 +314,7 @@ impl Default for Timing {
             disconnect_timeout_ms: DISCONNECT_TIMEOUT_MS,
             registration_timeout_ms: REGISTRATION_TIMEOUT_MS,
             peer_dead_threshold: PEER_DEAD_THRESHOLD,
+            peer_lease_ms: PEER_LEASE_MS,
         }
     }
 }
@@ -325,6 +332,7 @@ impl Timing {
             disconnect_timeout_ms: 10_000,
             registration_timeout_ms: 15_000,
             peer_dead_threshold: 3,
+            peer_lease_ms: PEER_LEASE_MS,
         }
     }
 
@@ -355,6 +363,9 @@ impl Timing {
         if self.peer_dead_threshold == 0 {
             anyhow::bail!("Timing::peer_dead_threshold must be greater than zero");
         }
+        if self.peer_lease_ms == 0 {
+            anyhow::bail!("Timing::peer_lease_ms must be greater than zero");
+        }
         Ok(())
     }
 
@@ -372,6 +383,10 @@ impl Timing {
 
     pub fn registration_timeout(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.registration_timeout_ms)
+    }
+
+    pub fn peer_lease(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.peer_lease_ms)
     }
 }
 

@@ -19,6 +19,7 @@ fn test_timing() -> Timing {
         disconnect_timeout_ms: 1_000,
         registration_timeout_ms: 5_000,
         peer_dead_threshold: 3,
+        ..Timing::default()
     }
 }
 

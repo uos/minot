@@ -41,7 +41,11 @@ to each other without starting a Minot coordinator or acquiring a lock file.
 
 Peers talk over QUIC. `MINOT_PEER_TRANSPORT=zenoh` or
 `NodeConfig::peer_transport(PeerTransport::Zenoh)` selects Zenoh instead. All
-nodes of a swarm must use the same transport.
+nodes of a swarm must use the same transport. Zenoh sends reliable traffic over
+TCP. On a link with heavy burst loss, TCP can stall for longer than the peer
+lease, and the peer then counts as lost. With UDP endpoints, Zenoh also sends its
+own control messages over UDP while no TCP link is up, and losing them can delay
+discovery. QUIC keeps such a link.
 
 Nodes find each other by multicast on the port `MINOT_ZENOH_PORT` (default
 `7447`) and pass on the peers they know. For Docker or routed networks without
@@ -73,11 +77,14 @@ Explicit `MINOT_COORD_ADDR` keeps its own port. Its per-user/per-port lock still
 requires a shared filesystem; use one designated coordinator for coordinated
 applications across separate containers.
 
-Peer `Reliable` delivery acknowledges subscriber queue acceptance. Missing
-acknowledgements or loss of a fatal reliable node cancels the peer run.
-Transient-local writers provide retained samples directly to late subscribers.
-Peer loss detection uses the QUIC connection or Zenoh liveliness. Coordinator
-heartbeat/reconnect settings continue to apply to coordinated modes.
+Peer `Reliable` delivery acknowledges subscriber queue acceptance. A reliable
+subscriber that goes away without being dropped or closed with
+`node.close().await` counts as crashed. Its `Reliable` publishers then fail and
+cancel the peer run, whether a sample is in flight or not. Loss of a node in
+`Reliable` mode cancels the peer run as well. A peer that stays silent for
+`Timing::peer_lease_ms` is lost. Transient-local writers provide retained
+samples directly to late subscribers. Coordinator heartbeat/reconnect settings
+continue to apply to coordinated modes.
 
 ### Shared memory
 

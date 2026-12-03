@@ -418,8 +418,9 @@ mod tests {
         pair_with(uni, None).await
     }
     async fn pair_with(uni: u32, initial_window: Option<u64>) -> Pair {
-        let (mut server, client) = crate::quic::quic_configs(false, initial_window).unwrap();
-        let mut transport = crate::quic::transport_config(initial_window).unwrap();
+        let lease = mt_sea::Timing::default().peer_lease();
+        let (mut server, client) = crate::quic::quic_configs(false, initial_window, lease).unwrap();
+        let mut transport = crate::quic::transport_config(initial_window, lease).unwrap();
         transport.max_concurrent_uni_streams(uni.into());
         server.transport_config(Arc::new(transport));
         let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));

@@ -123,7 +123,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// Tells whether a peer is gone, by the means its [`Relation`] allows.
 pub struct Liveness {
     relation: Relation,
-    /// How long a remote peer may stay silent.
+    /// How long a remote peer stays silent before it counts as gone.
     timeout: std::time::Duration,
     /// Cancelled when the process of a peer on this machine exits.
     exited: tokio_util::sync::CancellationToken,

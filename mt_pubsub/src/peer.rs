@@ -53,6 +53,225 @@ pub(crate) fn topic_key<T>(domain: u16, topic: &str) -> String {
         hex(topic)
     )
 }
+/// Query timeout of a reliable send. Zenoh needs one, and sends it in
+/// milliseconds, so it is long rather than `Duration::MAX`.
+const NO_DEADLINE: std::time::Duration = std::time::Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// Await a reliable delivery for as long as it takes. A warning every
+/// `interval` tells that the publisher waits for its subscribers.
+pub(crate) async fn without_deadline<F: std::future::Future>(
+    delivery: F,
+    key: &str,
+    interval: std::time::Duration,
+) -> F::Output {
+    tokio::pin!(delivery);
+    let started = tokio::time::Instant::now();
+    loop {
+        match tokio::time::timeout(interval, &mut delivery).await {
+            Ok(output) => return output,
+            Err(_) => log::warn!(
+                "Reliable sample on {key} waits for its subscribers since {:.1}s",
+                started.elapsed().as_secs_f64()
+            ),
+        }
+    }
+}
+/// Where a subscriber that ends on purpose declares a token for its reader
+/// key. Tokens of a session reach a peer in the order they were declared, and
+/// ahead of the end of any query the subscriber leaves unanswered. A reader
+/// whose token goes away without one crashed.
+fn left_key(domain: u16) -> String {
+    format!("minot/{domain}/pubsub/v1/left")
+}
+/// Readers or peers that left on purpose. An entry goes once it is gone for
+/// good and no reliable delivery is in flight.
+#[derive(Debug)]
+pub(crate) struct Departures<K> {
+    state: Mutex<DepartureState<K>>,
+}
+#[derive(Debug)]
+struct DepartureState<K> {
+    /// Departed ones, and whether each is gone for good.
+    left: HashMap<K, bool>,
+    /// Reliable deliveries in flight.
+    sending: usize,
+}
+impl<K: Eq + std::hash::Hash> Default for Departures<K> {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(DepartureState {
+                left: HashMap::new(),
+                sending: 0,
+            }),
+        }
+    }
+}
+impl<K: Eq + std::hash::Hash> Departures<K> {
+    pub(crate) fn left(&self, who: K) {
+        self.state.lock().unwrap().left.entry(who).or_insert(false);
+    }
+    pub(crate) fn has_left(&self, who: &K) -> bool {
+        self.state.lock().unwrap().left.contains_key(who)
+    }
+    /// `who` is gone for good, so no new delivery includes it. Returns
+    /// whether it left on purpose.
+    pub(crate) fn gone(&self, who: &K) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let idle = state.sending == 0;
+        match state.left.get_mut(who) {
+            Some(_) if idle => {
+                state.left.remove(who);
+                true
+            }
+            Some(gone) => {
+                *gone = true;
+                true
+            }
+            None => false,
+        }
+    }
+    /// Keeps departures until the returned guard of a delivery drops.
+    pub(crate) fn sending(self: &Arc<Self>) -> Sending<K> {
+        self.state.lock().unwrap().sending += 1;
+        Sending(Arc::clone(self))
+    }
+}
+/// A reliable delivery in flight, see [`Departures::sending`].
+pub(crate) struct Sending<K: Eq + std::hash::Hash>(Arc<Departures<K>>);
+impl<K: Eq + std::hash::Hash> Drop for Sending<K> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap();
+        state.sending -= 1;
+        if state.sending == 0 {
+            state.left.retain(|_, gone| !*gone);
+        }
+    }
+}
+/// `endpoints`, with a TCP endpoint at the same address before each unicast
+/// UDP one with a fixed port. Zenoh does not resend what a UDP link loses, so
+/// on a UDP link alone a lost declaration or acknowledgement is lost for
+/// good. With both links, Zenoh sends reliable traffic over TCP and
+/// best-effort samples over UDP.
+fn with_tcp(endpoints: Vec<String>) -> Vec<String> {
+    let mut all = Vec::with_capacity(endpoints.len() * 2);
+    for endpoint in endpoints {
+        if let Some(address) = endpoint.strip_prefix("udp/") {
+            match tcp_twin(address) {
+                Some(tcp) if !all.contains(&tcp) => all.push(tcp),
+                Some(_) => {}
+                None => log::warn!(
+                    "UDP endpoint {endpoint} gets no TCP link, so a lost reliable message stays lost"
+                ),
+            }
+        }
+        if !all.contains(&endpoint) {
+            all.push(endpoint);
+        }
+    }
+    all
+}
+/// The TCP endpoint for the address of a UDP endpoint, unless the address is
+/// multicast or has port 0. A port 0 listener gets a different port for TCP
+/// than for UDP, which a peer cannot know.
+fn tcp_twin(address: &str) -> Option<String> {
+    // Metadata and configuration follow `?` and `#`.
+    let end = address.find(['?', '#']).unwrap_or(address.len());
+    let (host, port) = address[..end].rsplit_once(':')?;
+    if port.parse::<u16>().ok()? == 0 {
+        return None;
+    }
+    let ip = host.trim_start_matches('[').trim_end_matches(']');
+    if ip
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_multicast())
+    {
+        return None;
+    }
+    Some(format!("tcp/{}", &address[..end]))
+}
+/// The Zenoh id of the node of a reader key, which ends in `<zid>_<n>`.
+fn reader_zid(reader: &str) -> &str {
+    let id = reader.rsplit('/').next().unwrap_or(reader);
+    id.rsplit_once('_').map_or(id, |(zid, _)| zid)
+}
+/// The streamed links to each peer, and the losses among them. Zenoh sends
+/// reliable traffic on the first streamed link to a peer, and keeps the
+/// connection while the peer has another link. What the first link still
+/// carried when it went is gone and is never answered, so a reader on that
+/// peer counts as lost. A later link carries no reliable traffic while the
+/// first one is up, so losing it loses nothing.
+#[derive(Debug, Default)]
+struct Links {
+    state: Mutex<LinkState>,
+    /// Notified when a link comes or goes, or a reader goes.
+    changed: tokio::sync::Notify,
+    /// Whether the node has UDP links next to the streamed ones.
+    with_udp: bool,
+}
+#[derive(Debug, Default)]
+struct LinkState {
+    /// Streamed links by Zenoh id of the peer, in the order Zenoh added them.
+    streamed: HashMap<String, Vec<String>>,
+    /// Losses of the first streamed link, by Zenoh id of the peer.
+    lost: HashMap<String, u64>,
+}
+impl Links {
+    fn added(&self, zid: String, link: String) {
+        self.state
+            .lock()
+            .unwrap()
+            .streamed
+            .entry(zid)
+            .or_default()
+            .push(link);
+        self.changed.notify_waiters();
+    }
+    fn removed(&self, zid: String, link: &str) {
+        let mut state = self.state.lock().unwrap();
+        let links = state.streamed.entry(zid.clone()).or_default();
+        let first = links.first().is_some_and(|first| first == link);
+        links.retain(|other| other != link);
+        if links.is_empty() {
+            state.streamed.remove(&zid);
+        }
+        if first {
+            *state.lost.entry(zid).or_default() += 1;
+        }
+        self.changed.notify_waiters();
+    }
+    fn lost(&self) -> HashMap<String, u64> {
+        self.state.lock().unwrap().lost.clone()
+    }
+    /// Whether the node of one of `readers` lost the link that carried its
+    /// reliable traffic since `before`.
+    fn lost_since<'a>(
+        &self,
+        before: &HashMap<String, u64>,
+        readers: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        let state = self.state.lock().unwrap();
+        readers.into_iter().any(|reader| {
+            let zid = reader_zid(reader);
+            state.lost.get(zid).copied().unwrap_or(0) > before.get(zid).copied().unwrap_or(0)
+        })
+    }
+    /// Whether the node of each of `readers` has a streamed link.
+    fn streamed<'a>(&self, readers: impl IntoIterator<Item = &'a String>) -> bool {
+        let state = self.state.lock().unwrap();
+        readers
+            .into_iter()
+            .all(|reader| state.streamed.contains_key(reader_zid(reader)))
+    }
+}
+/// Tell every node of the domain to shut down.
+async fn torpedo(session: &zenoh::Session, domain: u16, message: &str) {
+    let _ = session
+        .put(
+            format!("minot/{domain}/pubsub/v1/torpedo"),
+            message.to_owned(),
+        )
+        .await;
+}
 fn ze(error: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("Zenoh: {error}")
 }
@@ -150,6 +369,21 @@ pub struct PeerNode {
     domain: u16,
     timeout: std::time::Duration,
     _alive: zenoh::liveliness::LivelinessToken,
+    /// Readers anywhere that ended on purpose, see [`left_key`].
+    departures: Arc<Departures<String>>,
+    _departures: zenoh::pubsub::Subscriber<()>,
+    /// Watches the readers of the topics in `reliable`.
+    _readers: zenoh::pubsub::Subscriber<()>,
+    /// Topic keys of this node's Reliable publishers, with their count.
+    reliable: Arc<Mutex<HashMap<String, usize>>>,
+    /// Cancelled by [`PeerNode::close`] before the shutdown.
+    closing: CancellationToken,
+    /// The subscriber tasks of this node.
+    subscribers: tokio_util::task::TaskTracker,
+    /// Cancelled once the session is closed.
+    closed: CancellationToken,
+    links: Arc<Links>,
+    _link_events: zenoh::session::LinkEventsListener<()>,
 }
 impl Drop for PeerNode {
     fn drop(&mut self) {
@@ -176,14 +410,44 @@ impl PeerNode {
                 "1000000",
             )
             .map_err(ze)?;
-        if let Some(endpoint) = &config.listen_endpoint {
+        // A peer silent for the lease is gone. A link that cannot send for as
+        // long is closed, not earlier.
+        let lease = config.node_options().timing.peer_lease();
+        network
+            .insert_json5("transport/link/tx/lease", &lease.as_millis().to_string())
+            .map_err(ze)?;
+        network
+            .insert_json5(
+                "transport/link/tx/queue/congestion_control/block/wait_before_close",
+                &lease.as_micros().to_string(),
+            )
+            .map_err(ze)?;
+        let listen = config.listen_endpoint.iter().cloned().collect::<Vec<_>>();
+        let bootstrap = config.bootstrap_endpoints();
+        let with_udp = listen
+            .iter()
+            .chain(bootstrap.iter().flatten())
+            .any(|e| e.starts_with("udp/"));
+        if with_udp {
+            // A TCP link next to the UDP one carries what must not be lost.
             network
-                .insert_json5("listen/endpoints", &serde_json::to_string(&[endpoint])?)
+                .insert_json5("transport/unicast/max_links", "2")
                 .map_err(ze)?;
         }
-        if let Some(endpoints) = config.bootstrap_endpoints() {
+        if !listen.is_empty() {
             network
-                .insert_json5("connect/endpoints", &serde_json::to_string(&endpoints)?)
+                .insert_json5(
+                    "listen/endpoints",
+                    &serde_json::to_string(&with_tcp(listen))?,
+                )
+                .map_err(ze)?;
+        }
+        if let Some(endpoints) = bootstrap {
+            network
+                .insert_json5(
+                    "connect/endpoints",
+                    &serde_json::to_string(&with_tcp(endpoints))?,
+                )
                 .map_err(ze)?;
             network
                 .insert_json5("connect/exit_on_failure", "false")
@@ -208,7 +472,7 @@ impl PeerNode {
             .history(true)
             .await
             .map_err(ze)?;
-        let torpedo = session
+        let torpedoes = session
             .declare_subscriber(format!("minot/{domain}/pubsub/v1/torpedo"))
             .await
             .map_err(ze)?;
@@ -217,25 +481,129 @@ impl PeerNode {
             .declare_token(format!("{nodes}/{id}/{}", qos_code(config.node_mode())))
             .await
             .map_err(ze)?;
+        // Callbacks run as tokens arrive, in the order they were declared,
+        // so a publisher sees a departure before the reader's token goes and
+        // before a query the reader leaves unanswered ends.
+        let departures = Arc::new(Departures::default());
+        let left = format!("{}/", left_key(domain));
+        let record = Arc::clone(&departures);
+        let departed = session
+            .liveliness()
+            .declare_subscriber(format!("{left}**"))
+            .callback(move |sample| {
+                if sample.kind() == SampleKind::Put
+                    && let Some(reader) = sample.key_expr().as_str().strip_prefix(&left)
+                {
+                    record.left(reader.to_owned());
+                }
+            })
+            .await
+            .map_err(ze)?;
+        // A reader that expects reliable delivery and goes away without a
+        // departure crashed. With a Reliable publisher on its topic, this
+        // node fails.
+        let reliable = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+        let (crash, mut crashes) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let links = Arc::new(Links {
+            with_udp,
+            ..Links::default()
+        });
+        let (record, watched, failing, gone) = (
+            Arc::clone(&departures),
+            Arc::clone(&reliable),
+            shutdown.clone(),
+            Arc::clone(&links),
+        );
+        let readers = session
+            .liveliness()
+            .declare_subscriber(format!("minot/{domain}/pubsub/v1/topics/*/*/readers/*/*"))
+            .history(true)
+            .callback(move |sample| {
+                if sample.kind() != SampleKind::Delete {
+                    return;
+                }
+                gone.changed.notify_waiters();
+                let token = sample.key_expr().as_str();
+                let Some((reader, qos)) = token.rsplit_once('/') else {
+                    return;
+                };
+                if record.gone(&reader.to_owned()) || qos == "0" || failing.is_cancelled() {
+                    return;
+                }
+                let topic = reader
+                    .rsplit_once("/readers/")
+                    .map_or(reader, |(key, _)| key);
+                if watched.lock().unwrap().contains_key(topic) {
+                    let _ = crash.send(reader.to_owned());
+                }
+            })
+            .await
+            .map_err(ze)?;
+        let record = Arc::clone(&links);
+        let link_events = session
+            .info()
+            .link_events_listener()
+            .history(true)
+            .callback(move |event| {
+                let link = event.link();
+                log::debug!(
+                    "Link {:?} to {}: {} -> {}",
+                    event.kind(),
+                    link.zid(),
+                    link.src(),
+                    link.dst()
+                );
+                if link.is_streamed() {
+                    let (zid, id) = (
+                        link.zid().to_string(),
+                        format!("{} {}", link.src(), link.dst()),
+                    );
+                    match event.kind() {
+                        SampleKind::Put => record.added(zid, id),
+                        SampleKind::Delete => record.removed(zid, &id),
+                    }
+                }
+            })
+            .await
+            .map_err(ze)?;
         let connection = mt_sea::ConnectionState::for_session(shutdown.clone());
         let session_task = Arc::clone(&session);
         let stop = shutdown.clone();
+        let subscribers = tokio_util::task::TaskTracker::new();
+        let announced = subscribers.clone();
+        let closed = CancellationToken::new();
+        let done = closed.clone();
+        let closing = CancellationToken::new();
+        let on_purpose = closing.clone();
         tokio::spawn(async move {
-            loop {
+            let deliberate = loop {
                 tokio::select! {
-                    _ = stop.cancelled() => break,
+                    _ = stop.cancelled() => break on_purpose.is_cancelled(),
+                    Some(reader) = crashes.recv() => {
+                        let message = format!("Reliable subscriber crashed: {reader}");
+                        log::warn!("{message}");
+                        torpedo(&session_task, domain, &message).await;
+                        stop.cancel(); break false;
+                    }
                     event = live.recv_async() => match event {
                         Ok(sample) if sample.kind() == SampleKind::Delete && sample.key_expr().as_str().ends_with("/1") => {
                             log::warn!("Reliable pub/sub peer disappeared: {}", sample.key_expr());
-                            stop.cancel(); break;
+                            stop.cancel(); break false;
                         }
                         Ok(_) => {},
-                        Err(_) => { stop.cancel(); break; }
+                        Err(_) => { stop.cancel(); break false; }
                     },
-                    _ = torpedo.recv_async() => { stop.cancel(); break; }
+                    _ = torpedoes.recv_async() => { stop.cancel(); break false; }
                 }
+            };
+            // A node closed on purpose lets its subscribers announce that they
+            // leave before the session goes.
+            if deliberate {
+                announced.close();
+                announced.wait().await;
             }
             let _ = session_task.close().await;
+            done.cancel();
         });
         Ok(Arc::new(Self {
             session,
@@ -245,6 +613,15 @@ impl PeerNode {
             domain,
             timeout: config.node_options().timing.registration_timeout(),
             _alive: alive,
+            departures,
+            _departures: departed,
+            _readers: readers,
+            reliable,
+            closing,
+            subscribers,
+            closed,
+            links,
+            _link_events: link_events,
         }))
     }
     fn check_alive(&self) -> Result<()> {
@@ -252,14 +629,14 @@ impl PeerNode {
         Ok(())
     }
     async fn fail(&self, message: &str) {
-        let _ = self
-            .session
-            .put(
-                format!("minot/{}/pubsub/v1/torpedo", self.domain),
-                message.to_owned(),
-            )
-            .await;
+        torpedo(&self.session, self.domain, message).await;
         self.shutdown.cancel();
+    }
+    /// Shut down on purpose and wait until the session is closed.
+    pub(crate) async fn close(&self) {
+        self.closing.cancel();
+        self.shutdown.cancel();
+        self.closed.cancelled().await;
     }
     async fn tokens(&self, selector: String, policy: TokenQuery) -> Result<HashSet<String>> {
         self.check_alive()?;
@@ -309,6 +686,15 @@ struct PublisherState {
 impl Drop for PublisherState {
     fn drop(&mut self) {
         self.stop.cancel();
+        if self.qos.reliability_mode() == Reliability::Reliable {
+            let mut reliable = self.node.reliable.lock().unwrap();
+            if let Some(count) = reliable.get_mut(&self.key) {
+                *count -= 1;
+                if *count == 0 {
+                    reliable.remove(&self.key);
+                }
+            }
+        }
     }
 }
 #[derive(Debug)]
@@ -384,6 +770,14 @@ impl<T: Sendable> PeerPublisher<T> {
             .declare_token(format!("{key}/writers/{writer}/{}", qos_code(qos)))
             .await
             .map_err(ze)?;
+        if qos.reliability_mode() == Reliability::Reliable {
+            *node
+                .reliable
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_default() += 1;
+        }
         Ok(Self {
             state: Arc::new(PublisherState {
                 node,
@@ -458,37 +852,143 @@ impl<T: Sendable> PeerPublisher<T> {
                 .map_err(ze)?;
             return Ok(());
         }
-        let expected: HashSet<_> = state
+        // Departures stay known until this delivery ends.
+        let _sending = state.node.departures.sending();
+        // A reader's token ends in its QoS code.
+        let mut expected = HashSet::new();
+        let mut lossy = Vec::new();
+        for token in state
             .node
             .tokens(format!("{}/readers/*/*", state.key), TokenQuery::Complete)
             .await?
-            .into_iter()
-            .map(|token| token.rsplit_once('/').unwrap().0.to_owned())
-            .collect();
+        {
+            let (reader, qos) = token.rsplit_once('/').unwrap();
+            if qos == "0" {
+                lossy.push(reader.to_owned());
+            } else {
+                expected.insert(reader.to_owned());
+            }
+        }
+        // The publisher serves a BestEffort reader best effort: its query
+        // drops on a congested link, and nobody waits for its acknowledgement.
+        for reader in &lossy {
+            let sent = state
+                .node
+                .session
+                .get(reader)
+                .payload(bytes.clone())
+                .congestion_control(zenoh::qos::CongestionControl::Drop)
+                .timeout(state.node.timeout)
+                .await;
+            if let Err(error) = sent {
+                log::debug!("Sample for BestEffort reader {reader} not sent: {error}");
+            }
+        }
         if expected.is_empty() {
             return Ok(());
         }
-        let replies = state
-            .node
-            .session
-            .get(format!("{}/readers/*", state.key))
-            .payload(bytes)
-            .target(QueryTarget::All)
-            .consolidation(ConsolidationMode::None)
-            .timeout(state.node.timeout)
-            .await
-            .map_err(ze)?;
-        let mut acknowledged = HashSet::new();
-        while let Ok(reply) = replies.recv_async().await {
-            if let Ok(sample) = reply.result() {
-                acknowledged.insert(sample.key_expr().to_string());
+        // One query reaches all readers. With BestEffort readers about, each
+        // of the others gets a query of its own instead.
+        let selectors = if lossy.is_empty() {
+            vec![format!("{}/readers/*", state.key)]
+        } else {
+            expected.iter().cloned().collect()
+        };
+        let links = &state.node.links;
+        if links.with_udp {
+            // Zenoh sends reliable traffic over a UDP link while a peer has no
+            // other, and a lost message is never resent. The sample waits for
+            // a streamed link to every remote reader that has not left.
+            let own = state.node.session.zid().to_string();
+            let departures = &state.node.departures;
+            let linked = async {
+                loop {
+                    let changed = links.changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    if links.streamed(expected.iter().filter(|reader| {
+                        reader_zid(reader) != own && !departures.has_left(*reader)
+                    })) {
+                        break;
+                    }
+                    changed.await;
+                }
+            };
+            tokio::select! {
+                _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
+                () = without_deadline(linked, &state.key, state.node.timeout) => {}
             }
         }
-        if !expected.is_subset(&acknowledged) {
-            let message = format!(
-                "Reliable delivery missing {} subscriber acknowledgements",
-                expected.difference(&acknowledged).count()
+        // Reliable waits for its subscribers as long as they are alive. A slow
+        // subscriber is alive. Zenoh ends a query once every reader replied,
+        // dropped its queryable, or lost its link.
+        let links_before = links.lost();
+        let mut queries = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let replies = state
+                .node
+                .session
+                .get(selector)
+                .payload(bytes.clone())
+                .target(QueryTarget::All)
+                .consolidation(ConsolidationMode::None)
+                .timeout(NO_DEADLINE)
+                .await
+                .map_err(ze)?;
+            queries.push(replies);
+        }
+        let collect = async {
+            let mut acknowledged = HashSet::new();
+            'queries: for replies in &queries {
+                while !expected.is_subset(&acknowledged) {
+                    let lost = links.changed.notified();
+                    tokio::pin!(lost);
+                    lost.as_mut().enable();
+                    // A reader whose node lost a reliable link does not
+                    // answer, as what the link carried is gone.
+                    let waiting = expected.difference(&acknowledged);
+                    if links.lost_since(&links_before, waiting) {
+                        log::debug!("Reliable sample on {} lost a link to a reader", state.key);
+                        break 'queries;
+                    }
+                    tokio::select! {
+                        reply = replies.recv_async() => {
+                            let Ok(reply) = reply else { break };
+                            match reply.result() {
+                                Ok(sample) => {
+                                    acknowledged.insert(sample.key_expr().to_string());
+                                }
+                                Err(error) => log::debug!(
+                                    "Reliable sample on {} got an error reply: {}",
+                                    state.key,
+                                    error.payload().try_to_string().unwrap_or_default()
+                                ),
+                            }
+                        }
+                        _ = &mut lost => {}
+                    }
+                }
+            }
+            acknowledged
+        };
+        let acknowledged = tokio::select! {
+            _ = state.node.shutdown.cancelled() => bail!("pub/sub node is shut down"),
+            acknowledged = without_deadline(collect, &state.key, state.node.timeout) => acknowledged,
+        };
+        // A reader without an acknowledgement that announced it left ended
+        // on purpose and counts as served.
+        let departures = &state.node.departures;
+        let missing = expected
+            .difference(&acknowledged)
+            .filter(|reader| !departures.has_left(*reader))
+            .count();
+        if missing > 0 {
+            log::debug!(
+                "Reliable sample on {}: expected {expected:?}, acknowledged {acknowledged:?}",
+                state.key
             );
+            let message =
+                format!("Reliable delivery missing {missing} subscriber acknowledgements");
             state.node.fail(&message).await;
             bail!(message);
         }
@@ -609,13 +1109,19 @@ impl<T: Sendable> PeerSubscriber<T> {
         let (snapshot_tx, mut snapshot_rx) = tokio::sync::mpsc::channel::<ZBytes>(32);
         let session_for_cache = Arc::clone(&node.session);
         let cache_timeout = node.timeout;
+        let left = left_key(node.domain);
+        let session = Arc::clone(&node.session);
         let (tx, chan) = tokio::sync::mpsc::channel(queue_size);
         let stop = node.shutdown.child_token();
         let quit = stop.clone();
-        tokio::spawn(async move {
-            let _token = token;
+        let (shutdown, closing) = (node.shutdown.clone(), node.closing.clone());
+        node.subscribers.spawn(async move {
             let mut seen = HashMap::new();
             let mut scratch = AlignedVec::new();
+            // A subscriber ends on purpose unless its node fails.
+            let on_purpose = || !shutdown.is_cancelled() || closing.is_cancelled();
+            // Whether the subscriber was dropped, or its node shut down.
+            let ended = || quit.is_cancelled() || tx.is_closed();
             loop {
                 tokio::select! {
                     _ = quit.cancelled() => break,
@@ -663,13 +1169,17 @@ impl<T: Sendable> PeerSubscriber<T> {
                     },
                     Some(bytes) = snapshot_rx.recv() => {
                         if let Err(error) = enqueue(&mut scratch, bytes.slices(), qos, &mut seen, &tx, &quit).await {
+                            if ended() { break; }
                             log::warn!("Discovered retained sample rejected: {error}"); break;
                         }
                     },
                     result = subscriber.recv_async() => {
                         let Ok(sample) = result else { break; };
                         crate::transfer::zenoh_received(sample.payload());
-                        if let Err(error) = enqueue(&mut scratch, sample.payload().slices(), qos, &mut seen, &tx, &quit).await { log::warn!("Peer sample rejected: {error}"); break; }
+                        if let Err(error) = enqueue(&mut scratch, sample.payload().slices(), qos, &mut seen, &tx, &quit).await {
+                            if ended() { break; }
+                            log::warn!("Peer sample rejected: {error}"); break;
+                        }
                     },
                     result = queryable.recv_async() => {
                         let Ok(query) = result else { break; };
@@ -677,12 +1187,32 @@ impl<T: Sendable> PeerSubscriber<T> {
                             crate::transfer::zenoh_received(bytes);
                             match enqueue(&mut scratch, bytes.slices(), qos, &mut seen, &tx, &quit).await {
                                 Ok(_) => { let _ = query.reply(reader_key.clone(), Vec::<u8>::new()).await; },
+                                // Closed while the sample waited for room:
+                                // served, unless the node fails.
+                                Err(_) if ended() && on_purpose() => {
+                                    let _ = query.reply(reader_key.clone(), Vec::<u8>::new()).await;
+                                    break;
+                                }
                                 Err(error) => { let _ = query.reply_err(error.to_string()).await; }
                             }
                         }
                     }
                 }
             }
+            let mut departure = None;
+            if on_purpose() {
+                match session
+                    .liveliness()
+                    .declare_token(format!("{left}/{reader_key}"))
+                    .await
+                {
+                    Ok(token) => departure = Some(token),
+                    Err(error) => log::debug!("Departure of {reader_key} not announced: {error}"),
+                }
+            }
+            drop(token);
+            drop(queryable);
+            drop(departure);
         });
         Ok(Self {
             _node: node,
@@ -705,6 +1235,62 @@ impl<T: Sendable> PeerSubscriber<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_departure_stays_while_a_delivery_is_in_flight() {
+        let departures = Arc::new(Departures::default());
+        departures.left(1);
+        let sending = departures.sending();
+        assert!(departures.gone(&1));
+        assert!(departures.has_left(&1));
+        drop(sending);
+        assert!(!departures.has_left(&1));
+    }
+
+    #[test]
+    fn a_departure_goes_once_gone_without_deliveries() {
+        let departures = Arc::new(Departures::default());
+        departures.left(1);
+        assert!(departures.has_left(&1));
+        assert!(departures.gone(&1));
+        assert!(!departures.has_left(&1));
+        // A reader that never announced its departure crashed.
+        assert!(!departures.gone(&2));
+    }
+
+    #[test]
+    fn only_losing_the_first_streamed_link_loses_reliable_traffic() {
+        let links = Links::default();
+        let reader = "minot/0/pubsub/v1/topics/a/b/readers/peer_1".to_owned();
+        assert!(!links.streamed([&reader]));
+        links.added("peer".into(), "first".into());
+        links.added("peer".into(), "duplicate".into());
+        assert!(links.streamed([&reader]));
+        let before = links.lost();
+        links.removed("peer".into(), "duplicate");
+        assert!(!links.lost_since(&before, [&reader]));
+        links.removed("peer".into(), "first");
+        assert!(links.lost_since(&before, [&reader]));
+        assert!(!links.streamed([&reader]));
+    }
+
+    #[test]
+    fn tcp_goes_with_unicast_udp_endpoints_of_a_fixed_port() {
+        assert_eq!(
+            with_tcp(vec!["udp/10.0.0.1:7447".into()]),
+            ["tcp/10.0.0.1:7447", "udp/10.0.0.1:7447"]
+        );
+        assert_eq!(
+            with_tcp(vec!["udp/[::1]:7447#iface=eth0".into()]),
+            ["tcp/[::1]:7447", "udp/[::1]:7447#iface=eth0"]
+        );
+        assert_eq!(with_tcp(vec!["udp/0.0.0.0:0".into()]), ["udp/0.0.0.0:0"]);
+        assert_eq!(
+            with_tcp(vec!["udp/224.0.0.224:7446".into()]),
+            ["udp/224.0.0.224:7446"]
+        );
+        assert_eq!(with_tcp(vec!["tcp/host:7447".into()]), ["tcp/host:7447"]);
+    }
 
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, PartialEq)]
     struct Cloud {

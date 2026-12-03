@@ -113,6 +113,18 @@ impl Node {
             NodeBackend::Coordinated(node) => node.mode(),
         }
     }
+    /// Shut the node down on purpose and wait until it is closed. Its peers
+    /// then know it left, so its reliable subscribers do not count as
+    /// crashed. A node shut down through its shutdown token fails, and so do
+    /// the Reliable publishers of its reliable subscribers.
+    /// In coordinated mode this only shuts the node down.
+    pub async fn close(&self) {
+        match &self.backend {
+            NodeBackend::Peer(node) => node.close().await,
+            NodeBackend::Quic(node) => node.close().await,
+            NodeBackend::Coordinated(node) => node.shutdown_token().cancel(),
+        }
+    }
     pub fn shutdown_token(&self) -> CancellationToken {
         match &self.backend {
             NodeBackend::Peer(node) => node.shutdown.clone(),
@@ -179,7 +191,7 @@ impl<T: Sendable> Publisher<T> {
     pub async fn subscriber_count(&self) -> anyhow::Result<usize> {
         match &self.backend {
             PublisherBackend::Peer(publisher) => publisher.subscriber_count().await,
-            PublisherBackend::Quic(publisher) => Ok(publisher.subscriber_count()),
+            PublisherBackend::Quic(publisher) => publisher.subscriber_count(),
             PublisherBackend::Coordinated(publisher) => {
                 match publisher.ship.ask_for_action(&publisher.topic).await? {
                     (mt_sea::Action::Shoot { target, .. }, _) => Ok(target.len()),

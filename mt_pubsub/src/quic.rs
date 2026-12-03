@@ -20,7 +20,8 @@
 //! but not authenticated: certificates are self-signed and never verified.
 use super::NodeConfig;
 use crate::peer::{
-    ArchivedWireSample, Outgoing, SharedBuffer, aligned, enqueue, qos_code, topic_key,
+    ArchivedWireSample, Departures, Outgoing, SharedBuffer, aligned, enqueue, qos_code, topic_key,
+    without_deadline,
 };
 use crate::quic_shm as shm;
 use crate::quic_stream::{self as stream, QuicStats, Sample, SamplePolicy, SampleStreams, bump};
@@ -55,24 +56,8 @@ const DATAGRAM_SEND_BUFFER: usize = 1 << 20;
 /// How long a node that shuts down waits for its queued datagrams to leave.
 const DATAGRAM_FLUSH: Duration = Duration::from_millis(100);
 
-fn env_ms(name: &str, default: u64) -> Duration {
-    Duration::from_millis(
-        std::env::var(name)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .filter(|ms| *ms > 0)
-            .unwrap_or(default),
-    )
-}
-/// A connection to a remote node that stays silent this long is dropped and
-/// dialed again. QUIC backs its probes off exponentially during an outage, so
-/// an old connection can stay quiet for seconds after the peer is back in
-/// range, while a new handshake takes one round trip. Connections to nodes on
-/// this machine are not timed, see [`watch_liveness`]. The timeout also bounds
-/// the handshake and the hello.
-fn idle_timeout() -> Duration {
-    env_ms("MINOT_QUIC_IDLE_MS", 3000)
-}
+/// Keep-alives and pings go out this many times per lease.
+const KEEP_ALIVES_PER_LEASE: u32 = 4;
 fn key_hash(key: &str) -> u64 {
     key.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
@@ -125,9 +110,13 @@ enum Control {
     },
     Undeclare(String),
     Torpedo(String),
-    /// Sent to a remote peer every third of [`idle_timeout`], so silence
-    /// means the peer or the link is gone.
+    /// Sent to a remote peer [`KEEP_ALIVES_PER_LEASE`] times per lease, so
+    /// silence means the peer or the link is gone.
     Ping,
+    /// The node shuts down on purpose. A sample of the peer that it leaves
+    /// unanswered from now on is served. The peer records that and then
+    /// closes the connection, which the leaving node waits for.
+    Leaving,
 }
 async fn write_control(stream: &mut quinn::SendStream, control: &Control) -> Result<()> {
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(control)?;
@@ -194,16 +183,19 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
     }
 }
 
-/// `initial_window`: see [`NodeConfig::quic_initial_window`].
-pub(crate) fn transport_config(initial_window: Option<u64>) -> Result<quinn::TransportConfig> {
-    let idle = idle_timeout();
+/// `initial_window`: see [`NodeConfig::quic_initial_window`]. `lease`: see
+/// [`mt_sea::Timing::peer_lease_ms`].
+pub(crate) fn transport_config(
+    initial_window: Option<u64>,
+    lease: Duration,
+) -> Result<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     // QUIC's own idle timeout cannot tell a paused node on this machine from
     // a dead one. `watch_liveness` decides per connection instead. The
     // keep-alives hold NAT mappings open.
     transport
         .max_idle_timeout(None)
-        .keep_alive_interval(Some(idle / 3))
+        .keep_alive_interval(Some(lease / KEEP_ALIVES_PER_LEASE))
         .max_concurrent_uni_streams(1024u32.into())
         .max_concurrent_bidi_streams(1024u32.into())
         .stream_receive_window((8u32 << 20).into())
@@ -226,8 +218,9 @@ pub(crate) fn transport_config(initial_window: Option<u64>) -> Result<quinn::Tra
 pub(crate) fn quic_configs(
     encrypt: bool,
     initial_window: Option<u64>,
+    lease: Duration,
 ) -> Result<(quinn::ServerConfig, quinn::ClientConfig)> {
-    let transport = Arc::new(transport_config(initial_window)?);
+    let transport = Arc::new(transport_config(initial_window, lease)?);
 
     let (mut server, mut client) = if encrypt {
         tls_configs()?
@@ -303,8 +296,16 @@ struct Sink {
     tx: mpsc::Sender<Incoming>,
 }
 type Retained = Arc<Mutex<Option<Bytes>>>;
-/// A peer with a subscriber: identifier, connection, shared memory link.
-type Reader = (u64, quinn::Connection, Option<Arc<shm::Link>>);
+/// A peer with a subscriber.
+#[derive(Debug)]
+struct Reader {
+    peer: u64,
+    conn: quinn::Connection,
+    link: Option<Arc<shm::Link>>,
+    /// One of its subscribers expects reliable delivery. Every publisher
+    /// serves a peer with only BestEffort subscribers best effort.
+    reliable: bool,
+}
 /// In the length field of an ordered sample: a shared memory token follows
 /// instead of the payload.
 const SHARED: u32 = u32::MAX;
@@ -323,6 +324,16 @@ struct State {
     /// Last sample of every transient-local writer of this node.
     retained: HashMap<String, (String, Retained)>,
 }
+/// A BestEffort writer ends the reliable subscribers of its topic on this
+/// node, wherever the writer runs.
+fn refuse_best_effort(state: &mut State, key: &str) {
+    if let Some(sinks) = state.sinks.get_mut(&key_hash(key))
+        && sinks.iter().any(|sink| sink.reliable)
+    {
+        log::warn!("BestEffort publisher cannot satisfy a reliable subscriber");
+        sinks.retain(|sink| !sink.reliable);
+    }
+}
 /// Tell the local subscribers of an undeclared writer that it is gone.
 fn forget(state: &State, endpoint: &str, decl: &Decl) {
     if decl.reader {
@@ -339,6 +350,8 @@ struct Inner {
     domain: u16,
     mode: u8,
     timeout: Duration,
+    /// See [`mt_sea::Timing::peer_lease_ms`].
+    lease: Duration,
     samples: SamplePolicy,
     counters: Arc<stream::Counters>,
     /// Traffic of the connections that are closed by now.
@@ -348,6 +361,14 @@ struct Inner {
     state: Mutex<State>,
     next: AtomicU64,
     shm: Option<Arc<shm::Hub>>,
+    /// The tasks that serve or dial a connection.
+    connections: tokio_util::task::TaskTracker,
+    /// Cancelled once the node has closed, see [`QuicNode::close`].
+    finished: CancellationToken,
+    /// Cancelled by [`QuicNode::close`] before the shutdown.
+    closing: CancellationToken,
+    /// Peers that announced they shut down, see [`Control::Leaving`].
+    departures: Arc<Departures<u64>>,
 }
 
 /// UDP traffic and packet counts of peer connections.
@@ -407,17 +428,37 @@ impl Inner {
                 qos: decl.qos,
             });
         }
+        if !decl.reader && decl.qos == 0 {
+            refuse_best_effort(&mut state, &decl.key);
+        }
         state.decls.insert(endpoint.to_owned(), decl);
     }
+    /// Withdraw a subscriber of this node.
+    fn remove_reader(&self, reader: &str, hash: u64) {
+        self.undeclare(reader);
+        let mut state = self.state.lock().unwrap();
+        if let Some(sinks) = state.sinks.get_mut(&hash) {
+            sinks.retain(|sink| sink.id != reader);
+        }
+    }
+    /// Withdraw a writer or reader of this node. A node that fails keeps
+    /// them declared until its connections close, so its peers see its
+    /// reliable subscribers crash.
     fn undeclare(&self, endpoint: &str) {
         let mut state = self.state.lock().unwrap();
         state.retained.remove(endpoint);
         if let Some(decl) = state.decls.remove(endpoint) {
-            for peer in state.peers.values() {
-                let _ = peer.control.send(Control::Undeclare(endpoint.to_owned()));
+            if !self.failing() {
+                for peer in state.peers.values() {
+                    let _ = peer.control.send(Control::Undeclare(endpoint.to_owned()));
+                }
             }
             forget(&state, endpoint, &decl);
         }
+    }
+    /// Whether the node shuts down without [`QuicNode::close`].
+    fn failing(&self) -> bool {
+        self.shutdown.is_cancelled() && !self.closing.is_cancelled()
     }
     /// Endpoints declared by this node and by connected peers.
     fn count(&self, key: &str, reader: bool, qos: Option<u8>) -> usize {
@@ -439,19 +480,34 @@ impl Inner {
             .peers
             .iter()
             .filter(|(_, peer)| peer.decls.values().any(|d| d.reader && d.key == key))
-            .map(|(id, peer)| (*id, peer.conn.clone(), peer.shm.clone()))
+            .map(|(id, peer)| Reader {
+                peer: *id,
+                conn: peer.conn.clone(),
+                link: peer.shm.clone(),
+                reliable: peer
+                    .decls
+                    .values()
+                    .any(|d| d.reader && d.key == key && d.qos != 0),
+            })
             .collect()
     }
-    fn sinks(&self, hash: u64) -> Vec<mpsc::Sender<Incoming>> {
+    /// Local subscribers, and whether each expects reliable delivery.
+    fn sinks(&self, hash: u64) -> Vec<(mpsc::Sender<Incoming>, bool)> {
         let state = self.state.lock().unwrap();
         state
             .sinks
             .get(&hash)
-            .map(|sinks| sinks.iter().map(|sink| sink.tx.clone()).collect())
+            .map(|sinks| {
+                sinks
+                    .iter()
+                    .filter(|sink| !sink.tx.is_closed())
+                    .map(|sink| (sink.tx.clone(), sink.reliable))
+                    .collect()
+            })
             .unwrap_or_default()
     }
     fn deliver_lossy(&self, hash: u64, bytes: &Bytes) {
-        for sink in self.sinks(hash) {
+        for (sink, _) in self.sinks(hash) {
             let _ = sink.try_send(Incoming::Sample {
                 bytes: bytes.clone(),
                 ack: None,
@@ -467,20 +523,31 @@ impl Inner {
         }
     }
     /// Hand a sample to every local subscriber in order. With `ack`, wait until
-    /// each has enqueued it; a subscriber that went away counts as served.
+    /// each has enqueued it. A subscriber that was closed meanwhile counts as
+    /// served. BestEffort subscribers are served best effort, and nobody
+    /// waits for them.
     async fn deliver_ordered(&self, hash: u64, bytes: &Bytes, ack: bool) -> bool {
         let mut pending = Vec::new();
-        for sink in self.sinks(hash) {
+        let mut accepted = true;
+        for (sink, reliable) in self.sinks(hash) {
+            if !reliable {
+                let _ = sink.try_send(Incoming::Sample {
+                    bytes: bytes.clone(),
+                    ack: None,
+                });
+                continue;
+            }
             let (tx, rx) = oneshot::channel();
             let incoming = Incoming::Sample {
                 bytes: bytes.clone(),
                 ack: ack.then_some(tx),
             };
-            if sink.send(incoming).await.is_ok() && ack {
-                pending.push(rx);
+            match sink.send(incoming).await {
+                Ok(()) if ack => pending.push(rx),
+                Ok(()) => {}
+                Err(_) => {}
             }
         }
-        let mut accepted = true;
         for reply in pending {
             accepted &= reply.await.unwrap_or(true);
         }
@@ -533,7 +600,7 @@ impl Inner {
         tokio::spawn(async move {
             tokio::select! {
                 _ = node.shutdown.cancelled() => return,
-                _ = tokio::time::sleep(idle_timeout()) => {}
+                _ = tokio::time::sleep(node.lease) => {}
             }
             let missing = {
                 let mut state = node.state.lock().unwrap();
@@ -550,16 +617,21 @@ impl Inner {
             return;
         }
         let node = Arc::clone(self);
-        tokio::spawn(async move {
+        self.connections.spawn(async move {
             let attempt = async {
                 let connecting = node.endpoint.connect(address, "minot")?;
                 anyhow::Ok(
-                    tokio::time::timeout(idle_timeout(), connecting)
+                    tokio::time::timeout(node.lease, connecting)
                         .await
                         .context("handshake timed out")??,
                 )
             };
-            let result = attempt.await;
+            // A dial still going when the node shuts down has no peer to say
+            // goodbye to.
+            let result = tokio::select! {
+                _ = node.shutdown.cancelled() => Err(anyhow!("node shut down")),
+                result = attempt => result,
+            };
             match result {
                 Ok(conn) => {
                     // Still marked as dialing until the peer is registered.
@@ -582,7 +654,10 @@ impl Inner {
         dialed: bool,
         dialing: Option<SocketAddr>,
     ) -> Result<()> {
-        let greeting = self.greet(&conn).await;
+        let greeting = tokio::select! {
+            _ = self.shutdown.cancelled() => Err(anyhow!("node shut down")),
+            greeting = self.greet(&conn) => greeting,
+        };
         if let Some(address) = dialing {
             self.state.lock().unwrap().dialing.remove(&address);
         }
@@ -596,6 +671,7 @@ impl Inner {
         let dialer = if dialed { self.id } else { remote };
         let (queue, mut queued) = mpsc::unbounded_channel();
         let pings = queue.clone();
+        let goodbye = queue.clone();
         {
             let mut state = self.state.lock().unwrap();
             if let Some(old) = state.peers.get(&remote) {
@@ -647,7 +723,13 @@ impl Inner {
         );
         // Every control message from the peer counts as hearing from it.
         let heard = Arc::new(tokio::sync::Notify::new());
-        watch_liveness(conn.clone(), relation, pings, Arc::clone(&heard));
+        watch_liveness(
+            conn.clone(),
+            relation,
+            pings,
+            Arc::clone(&heard),
+            self.lease,
+        );
         self.learn_all(peers, conn.remote_address());
         if self.shm.is_some() {
             // Not awaited before the peer is registered: until then the
@@ -737,8 +819,15 @@ impl Inner {
         while let Some(Ok(bytes)) = now(conn.read_datagram()) {
             self.deliver_datagram(&bytes);
         }
-        if self.shutdown.is_cancelled() {
+        // A node closed on purpose tells the peer, which records it and
+        // closes the connection. The peer so knows the node left on purpose
+        // before the connection ends, even on a link that loses the close.
+        // The node waits for that at most a lease.
+        if self.closing.is_cancelled() && conn.close_reason().is_none() {
             flush_datagrams(std::slice::from_ref(&conn)).await;
+            if goodbye.send(Control::Leaving).is_ok() {
+                let _ = tokio::time::timeout(self.lease, conn.closed()).await;
+            }
         }
         close(&conn, 0, b"");
         self.closed.lock().unwrap().add(&conn);
@@ -753,6 +842,26 @@ impl Inner {
         };
         if let Some(peer) = lost {
             log::debug!("QUIC peer {remote:016x} lost: {:?}", conn.close_reason());
+            // A peer that leaves without a departure crashed. A subscriber of
+            // it that expects reliable delivery fails this node's Reliable
+            // publishers of the topic.
+            let left = self.departures.gone(&remote);
+            let crashed = !left && !self.shutdown.is_cancelled() && {
+                let state = self.state.lock().unwrap();
+                peer.decls.values().any(|theirs| {
+                    theirs.reader
+                        && theirs.qos != 0
+                        && state
+                            .decls
+                            .values()
+                            .any(|ours| !ours.reader && ours.qos == 1 && ours.key == theirs.key)
+                })
+            };
+            if crashed {
+                let message = format!("Reliable subscriber crashed: peer {remote:016x}");
+                log::warn!("{message}");
+                self.fail(&message).await;
+            }
             if peer.mode == 1 && !self.shutdown.is_cancelled() {
                 log::warn!("Reliable pub/sub peer disappeared: {remote:016x}");
                 self.shutdown.cancel();
@@ -814,7 +923,7 @@ impl Inner {
             }
             Ok((send, recv, id, mode, peers, shm, presence))
         };
-        tokio::time::timeout(idle_timeout(), exchange)
+        tokio::time::timeout(self.lease, exchange)
             .await
             .context("hello timed out")?
     }
@@ -836,6 +945,12 @@ impl Inner {
     fn on_control(self: &Arc<Self>, remote: u64, conn: &quinn::Connection, control: Control) {
         match control {
             Control::Hello { .. } | Control::Ping => {}
+            Control::Leaving => {
+                // Recorded before the connection closes, so a publisher that
+                // sees the close sees the departure as well.
+                self.departures.left(remote);
+                close(conn, 0, b"leaving");
+            }
             Control::Peers(peers) => self.learn_all(peers, conn.remote_address()),
             Control::Torpedo(message) => {
                 log::warn!("pub/sub peer failed: {message}");
@@ -888,12 +1003,8 @@ impl Inner {
                                 .offer(Sample::new(conn.clone(), remote, hash, bytes, u64::MAX));
                         }
                     }
-                } else if qos == 0
-                    && let Some(sinks) = state.sinks.get_mut(&hash)
-                    && sinks.iter().any(|sink| sink.reliable)
-                {
-                    log::warn!("BestEffort publisher cannot satisfy a reliable subscriber");
-                    sinks.retain(|sink| !sink.reliable);
+                } else if qos == 0 {
+                    refuse_best_effort(&mut state, &key);
                 }
             }
         }
@@ -930,6 +1041,8 @@ impl Inner {
                 bytes.freeze()
             };
             let accepted = self.deliver_ordered(hash, &bytes, ack).await;
+            // A failing node does not answer, so the sample counts as lost.
+            ensure!(!self.failing(), "node fails");
             if ack {
                 send.write_all(&[u8::from(accepted)]).await?;
             }
@@ -943,7 +1056,7 @@ impl Inner {
                 incoming = self.endpoint.accept() => {
                     let Some(incoming) = incoming else { break; };
                     let node = Arc::clone(&self);
-                    tokio::spawn(async move {
+                    self.connections.spawn(async move {
                         if let Ok(conn) = incoming.await {
                             let _ = node.serve(conn, false, None).await;
                         }
@@ -951,12 +1064,12 @@ impl Inner {
                 }
             }
         }
-        let conns: Vec<_> = {
-            let state = self.state.lock().unwrap();
-            state.peers.values().map(|peer| peer.conn.clone()).collect()
-        };
-        flush_datagrams(&conns).await;
+        // Every peer has heard that this node leaves before the endpoint
+        // closes.
+        self.connections.close();
+        self.connections.wait().await;
         self.endpoint.close(0u32.into(), b"shutdown");
+        self.finished.cancel();
     }
     /// Keep a connection to every configured bootstrap peer. Host names are
     /// resolved on every attempt.
@@ -1079,7 +1192,8 @@ impl QuicNode {
             None if local => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             None => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
         };
-        let (server, client) = quic_configs(config.quic_encrypted(), config.quic_window())?;
+        let lease = config.node_options().timing.peer_lease();
+        let (server, client) = quic_configs(config.quic_encrypted(), config.quic_window(), lease)?;
         let socket = endpoint_socket(listen)
             .with_context(|| format!("cannot bind QUIC endpoint {listen}"))?;
         let runtime = quinn::default_runtime().context("no async runtime for QUIC")?;
@@ -1108,6 +1222,7 @@ impl QuicNode {
             domain: mt_sea::net::get_domain_id(),
             mode: qos_code(config.node_mode()),
             timeout: config.node_options().timing.registration_timeout(),
+            lease,
             samples: config.quic_sample_policy(),
             counters: Arc::default(),
             closed: Mutex::default(),
@@ -1116,6 +1231,10 @@ impl QuicNode {
             state: Mutex::default(),
             next: AtomicU64::new(1),
             shm: shm::Hub::open(id),
+            connections: tokio_util::task::TaskTracker::new(),
+            finished: CancellationToken::new(),
+            closing: CancellationToken::new(),
+            departures: Arc::default(),
         });
         tokio::spawn(Arc::clone(&inner).accept());
         if let Some(hub) = &inner.shm {
@@ -1149,6 +1268,13 @@ impl QuicNode {
         ensure!(!self.shutdown.is_cancelled(), "pub/sub node is shut down");
         Ok(())
     }
+    /// Shut down on purpose and wait until every peer heard that this node
+    /// leaves and the endpoint is closed.
+    pub(crate) async fn close(&self) {
+        self.inner.closing.cancel();
+        self.shutdown.cancel();
+        self.inner.finished.cancelled().await;
+    }
 }
 
 #[derive(Debug)]
@@ -1157,12 +1283,19 @@ struct Channel {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
 }
+#[derive(Debug)]
+struct Queue {
+    connection: usize,
+    tx: mpsc::Sender<shm::Lazy>,
+}
 #[derive(Debug, Default)]
 struct Sending {
     /// Send buffer, kept for reuse.
     spare: Option<AlignedVec>,
-    /// Ordered stream to every peer with a subscriber.
+    /// Reliable: ordered stream to every peer with a subscriber.
     channels: HashMap<u64, Channel>,
+    /// TryReliable: queue to every peer with a subscriber.
+    queues: HashMap<u64, Queue>,
     /// Large best-effort samples going out to each peer.
     streams: HashMap<u64, SampleStreams>,
 }
@@ -1237,8 +1370,9 @@ impl<T: Sendable> QuicPublisher<T> {
             _type: PhantomData,
         })
     }
-    pub(crate) fn subscriber_count(&self) -> usize {
-        self.state.node.inner.count(&self.state.key, true, None)
+    pub(crate) fn subscriber_count(&self) -> Result<usize> {
+        self.state.node.check_alive()?;
+        Ok(self.state.node.inner.count(&self.state.key, true, None))
     }
     pub(crate) async fn publish(&self, value: &T) -> Result<()> {
         let state = &self.state;
@@ -1272,65 +1406,134 @@ impl<T: Sendable> QuicPublisher<T> {
         }
         result
     }
+    /// Send a sample best effort to each of `readers`: as a datagram if it
+    /// fits, through shared memory to a peer on this host, or on a stream of
+    /// its own that gives up after the sample budget.
+    fn send_lossy(
+        &self,
+        sending: &mut Sending,
+        readers: Vec<Reader>,
+        bytes: &Bytes,
+        shared: &shm::Lazy,
+        sequence: u64,
+    ) {
+        let state = &self.state;
+        let inner = &state.node.inner;
+        let len = 8 + bytes.len();
+        let mut datagram = None::<Bytes>;
+        for Reader {
+            peer, conn, link, ..
+        } in readers
+        {
+            if conn.max_datagram_size().is_some_and(|max| len <= max) {
+                let datagram = datagram.get_or_insert_with(|| {
+                    let mut datagram = BytesMut::with_capacity(len);
+                    datagram.put_u64_le(state.hash);
+                    datagram.put_slice(bytes);
+                    datagram.freeze()
+                });
+                if conn.send_datagram(datagram.clone()).is_ok() {
+                    transfer::network_sent(bytes.len());
+                }
+                continue;
+            }
+            if let Some(link) = link {
+                let worth = shm::worth_sharing(bytes.len());
+                if worth {
+                    transfer::shm_send_attempt();
+                }
+                match link.lossy(state.hash, shared) {
+                    // Passed, or dropped for a subscriber that is behind.
+                    Ok(()) => continue,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) if worth => transfer::shm_send_fallback(),
+                    Err(_) => {}
+                }
+            }
+            // Datagrams are not fragmented. A larger sample gets a stream
+            // of its own, see `quic_stream.rs`.
+            let streams = sending.streams.entry(peer).or_insert_with(|| {
+                SampleStreams::new(inner.id, inner.samples, Arc::clone(&inner.counters))
+            });
+            streams.offer(Sample::new(conn, peer, state.hash, bytes.clone(), sequence));
+            transfer::network_sent(bytes.len());
+        }
+    }
     async fn send(&self, sending: &mut Sending, bytes: Bytes, sequence: u64) -> Result<()> {
         let state = &self.state;
         let inner = &state.node.inner;
         if state.qos.is_transient_local() {
             *state.retained.lock().unwrap() = Some(bytes.clone());
         }
+        // Departures stay known until a reliable delivery ends. Taken before
+        // the readers, so none of them departs unnoticed.
+        let _sending = (state.qos.reliability_mode() == Reliability::Reliable)
+            .then(|| inner.departures.sending());
         let readers = inner.readers(&state.key);
-        let mut shared = shm::Lazy::new(&bytes);
+        let shared = shm::Lazy::new(bytes.clone());
         if state.qos.reliability_mode() == Reliability::BestEffort {
             inner.deliver_lossy(state.hash, &bytes);
-            let len = 8 + bytes.len();
-            let mut datagram = None::<Bytes>;
-            for (peer, conn, link) in readers {
-                if conn.max_datagram_size().is_some_and(|max| len <= max) {
-                    let datagram = datagram.get_or_insert_with(|| {
-                        let mut datagram = BytesMut::with_capacity(len);
-                        datagram.put_u64_le(state.hash);
-                        datagram.put_slice(&bytes);
-                        datagram.freeze()
-                    });
-                    if conn.send_datagram(datagram.clone()).is_ok() {
-                        transfer::network_sent(bytes.len());
-                    }
-                    continue;
-                }
-                if let Some(link) = link {
-                    let worth = shm::worth_sharing(bytes.len());
-                    if worth {
-                        transfer::shm_send_attempt();
-                    }
-                    match link.lossy(state.hash, &mut shared) {
-                        // Passed, or dropped for a subscriber that is behind.
-                        Ok(()) => continue,
-                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(_) if worth => transfer::shm_send_fallback(),
-                        Err(_) => {}
-                    }
-                }
-                // Datagrams are not fragmented. A larger sample gets a stream
-                // of its own, see `quic_stream.rs`.
-                let streams = sending.streams.entry(peer).or_insert_with(|| {
-                    SampleStreams::new(inner.id, inner.samples, Arc::clone(&inner.counters))
-                });
-                streams.offer(Sample::new(conn, peer, state.hash, bytes.clone(), sequence));
-                transfer::network_sent(bytes.len());
-            }
+            self.send_lossy(sending, readers, &bytes, &shared, sequence);
             return Ok(());
         }
 
-        let ack = state.qos.reliability_mode() == Reliability::Reliable;
+        if state.qos.reliability_mode() == Reliability::TryReliable {
+            // A peer that cannot take the sample misses it, and the send
+            // still succeeds. A queue goes with the peer's last subscriber.
+            sending
+                .queues
+                .retain(|peer, _| readers.iter().any(|reader| reader.peer == *peer));
+            for Reader {
+                peer, conn, link, ..
+            } in readers
+            {
+                let fresh = sending.queues.get(&peer).is_none_or(|queue| {
+                    queue.connection != conn.stable_id() || queue.tx.is_closed()
+                });
+                if fresh {
+                    let queue = Queue {
+                        connection: conn.stable_id(),
+                        tx: ordered_queue(conn, link, state.hash),
+                    };
+                    sending.queues.insert(peer, queue);
+                }
+                if let Err(mpsc::error::TrySendError::Full(_)) =
+                    sending.queues[&peer].tx.try_send(shared.clone())
+                {
+                    log::debug!(
+                        "TryReliable sample on {} dropped for congested peer {peer:016x}",
+                        state.key
+                    );
+                }
+            }
+            // Local subscribers hold the publisher up to the send budget.
+            tokio::time::timeout(
+                inner.timeout,
+                inner.deliver_ordered(state.hash, &bytes, false),
+            )
+            .await
+            .context("pub/sub send timed out")?;
+            return Ok(());
+        }
+
+        // A peer with only BestEffort subscribers is served best effort.
+        let (readers, lossy): (Vec<_>, Vec<_>) =
+            readers.into_iter().partition(|reader| reader.reliable);
+        self.send_lossy(sending, lossy, &bytes, &shared, sequence);
+        // Stream to a peer that no longer has a subscriber.
+        sending
+            .channels
+            .retain(|peer, _| readers.iter().any(|reader| reader.peer == *peer));
         let channels = &mut sending.channels;
         let delivery = async {
-            let mut header = [0u8; 13];
-            header[4] = u8::from(ack);
-            header[5..].copy_from_slice(&state.hash.to_le_bytes());
-            // Peers that shut down while the sample was on its way: they are
-            // no longer subscribers, so they do not fail the delivery.
+            // Peers that shut down on purpose while the sample was on its way are
+            // no longer subscribers and do not fail the delivery.
             let mut gone = Vec::new();
-            for (peer, conn, link) in &readers {
+            let departed = |peer: u64| inner.departures.has_left(&peer);
+            for Reader {
+                peer, conn, link, ..
+            } in &readers
+            {
                 let written = async {
                     if channels
                         .get(peer)
@@ -1345,57 +1548,32 @@ impl<T: Sendable> QuicPublisher<T> {
                         channels.insert(*peer, channel);
                     }
                     let channel = channels.get_mut(peer).unwrap();
-                    let token = match link {
-                        Some(link) => {
-                            let worth = shm::worth_sharing(bytes.len());
-                            if worth {
-                                transfer::shm_send_attempt();
-                            }
-                            let token = link.ordered(state.hash, &mut shared).await.ok();
-                            if worth && token.is_none() {
-                                transfer::shm_send_fallback();
-                            }
-                            token
-                        }
-                        None => None,
-                    };
-                    if let Some(token) = token {
-                        header[..4].copy_from_slice(&SHARED.to_le_bytes());
-                        channel.send.write_all(&header).await?;
-                        channel.send.write_all(&token.to_le_bytes()).await?;
-                    } else {
-                        header[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-                        channel.send.write_all(&header).await?;
-                        channel.send.write_all(&bytes).await?;
-                        transfer::network_sent(bytes.len());
-                    }
-                    anyhow::Ok(())
-                }
-                .await;
-                match written {
+                    write_ordered(
+                        &mut channel.send,
+                        state.hash,
+                        true,
+                        &shared,
+                        link.as_deref(),
+                    )
+                    .await
+                };
+                match written.await {
                     Ok(()) => {}
-                    Err(_) if left(conn) => gone.push(*peer),
+                    Err(_) if departed(*peer) => gone.push(*peer),
                     Err(error) => return Err(error),
                 }
             }
-            let mut accepted = inner.deliver_ordered(state.hash, &bytes, ack).await;
-            if ack {
-                for (peer, conn, _) in &readers {
-                    if gone.contains(peer) {
-                        continue;
-                    }
-                    let mut reply = [0u8; 1];
-                    let read = channels
-                        .get_mut(peer)
-                        .unwrap()
-                        .recv
-                        .read_exact(&mut reply)
-                        .await;
-                    match read {
-                        Ok(()) => accepted &= reply[0] == 1,
-                        Err(_) if left(conn) => gone.push(*peer),
-                        Err(error) => return Err(error.into()),
-                    }
+            let mut accepted = inner.deliver_ordered(state.hash, &bytes, true).await;
+            for Reader { peer, .. } in &readers {
+                if gone.contains(peer) {
+                    continue;
+                }
+                let mut reply = [0u8; 1];
+                let channel = channels.get_mut(peer).unwrap();
+                match channel.recv.read_exact(&mut reply).await {
+                    Ok(()) => accepted &= reply[0] == 1,
+                    Err(_) if departed(*peer) => gone.push(*peer),
+                    Err(error) => return Err(error.into()),
                 }
             }
             for peer in gone {
@@ -1404,28 +1582,90 @@ impl<T: Sendable> QuicPublisher<T> {
             anyhow::Ok(accepted)
         };
         // Reliable waits for its subscribers as long as they are connected. A
-        // slow subscriber is alive, and a lost connection fails the delivery.
-        // TryReliable gives up after the send budget.
-        let outcome = if ack {
-            Ok(without_deadline(delivery, &state.key, inner.timeout).await)
-        } else {
-            tokio::time::timeout(inner.timeout, delivery).await
-        };
-        let failure = match outcome {
-            Ok(Ok(true)) => return Ok(()),
-            Ok(Ok(false)) => anyhow!("a subscriber rejected the sample"),
-            Ok(Err(error)) => error,
-            Err(_) => anyhow!("pub/sub send timed out"),
+        // slow subscriber is alive. A peer that announced it shuts down is
+        // served. One that loses its connection otherwise fails the delivery.
+        let failure = match without_deadline(delivery, &state.key, inner.timeout).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => anyhow!("a subscriber rejected the sample"),
+            Err(error) => error,
         };
         // A stream may have stopped in the middle of a sample.
         sending.channels.clear();
-        if ack {
-            let message = format!("Reliable delivery failed: {failure:#}");
-            inner.fail(&message).await;
-            bail!(message);
-        }
-        Err(failure)
+        let message = format!("Reliable delivery failed: {failure:#}");
+        inner.fail(&message).await;
+        bail!(message);
     }
+}
+
+/// Write one sample on a publisher's ordered stream. To a peer on this host
+/// the payload goes through shared memory, and the stream carries its token.
+async fn write_ordered(
+    send: &mut quinn::SendStream,
+    hash: u64,
+    ack: bool,
+    shared: &shm::Lazy,
+    link: Option<&shm::Link>,
+) -> Result<()> {
+    let bytes = shared.bytes();
+    let mut header = [0u8; 13];
+    header[4] = u8::from(ack);
+    header[5..].copy_from_slice(&hash.to_le_bytes());
+    let token = match link {
+        Some(link) => {
+            let worth = shm::worth_sharing(bytes.len());
+            if worth {
+                transfer::shm_send_attempt();
+            }
+            let token = link.ordered(hash, shared).await.ok();
+            if worth && token.is_none() {
+                transfer::shm_send_fallback();
+            }
+            token
+        }
+        None => None,
+    };
+    if let Some(token) = token {
+        header[..4].copy_from_slice(&SHARED.to_le_bytes());
+        send.write_all(&header).await?;
+        send.write_all(&token.to_le_bytes()).await?;
+    } else {
+        header[..4].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+        send.write_all(&header).await?;
+        send.write_all(bytes).await?;
+        transfer::network_sent(bytes.len());
+    }
+    Ok(())
+}
+
+/// Samples a TryReliable publisher queues for one peer. A full queue drops
+/// the sample for that peer.
+const ORDERED_QUEUE: usize = 16;
+
+/// Write a TryReliable publisher's samples to one peer, in order. The queue
+/// closes when the stream fails.
+fn ordered_queue(
+    conn: quinn::Connection,
+    link: Option<Arc<shm::Link>>,
+    hash: u64,
+) -> mpsc::Sender<shm::Lazy> {
+    let (tx, mut rx) = mpsc::channel::<shm::Lazy>(ORDERED_QUEUE);
+    tokio::spawn(async move {
+        let written = async {
+            // The peer answers on the stream for acknowledged samples only.
+            let (mut send, _recv) = conn.open_bi().await?;
+            while let Some(shared) = rx.recv().await {
+                write_ordered(&mut send, hash, false, &shared, link.as_deref()).await?;
+            }
+            anyhow::Ok(())
+        };
+        if let Err(error) = written.await {
+            log::debug!(
+                "TryReliable stream to {} ended: {error:#}",
+                conn.remote_address()
+            );
+        }
+    });
+    tx
 }
 
 /// Wait, at most [`DATAGRAM_FLUSH`], until the datagrams queued on `conns`
@@ -1451,17 +1691,17 @@ fn now<F: std::future::Future>(future: F) -> Option<F::Output> {
 }
 
 /// Close `conn` unless it is closed already. quinn's `close` replaces the
-/// reason of a connection the peer closed with `LocallyClosed`, and [`left`]
-/// needs the peer's reason.
+/// reason of a connection the peer closed with `LocallyClosed`, and the log
+/// of a lost peer shows the peer's reason.
 fn close(conn: &quinn::Connection, code: u32, reason: &[u8]) {
     if conn.close_reason().is_none() {
         conn.close(code.into(), reason);
     }
 }
 
-/// Close `conn` once its peer is gone. A remote peer is gone when
-/// [`idle_timeout`] passes without a control message, although both sides
-/// send a ping every third of it. A peer on this machine is gone when its
+/// Close `conn` once its peer is gone. A remote peer is gone when `lease`
+/// passes without a control message, although both sides send pings
+/// [`KEEP_ALIVES_PER_LEASE`] times per lease. A peer on this machine is gone when its
 /// process exits, however long it is silent, as when it is paused or swapped
 /// out. A peer in this process closes its connections itself.
 fn watch_liveness(
@@ -1469,6 +1709,7 @@ fn watch_liveness(
     relation: mt_sea::presence::Relation,
     control: mpsc::UnboundedSender<Control>,
     heard: Arc<tokio::sync::Notify>,
+    lease: Duration,
 ) {
     use mt_sea::presence::Relation;
     match relation {
@@ -1482,10 +1723,9 @@ fn watch_liveness(
             });
         }
         Relation::Remote => {
-            let idle = idle_timeout();
             let pinged = conn.clone();
             tokio::spawn(async move {
-                let mut pings = tokio::time::interval(idle / 3);
+                let mut pings = tokio::time::interval(lease / KEEP_ALIVES_PER_LEASE);
                 loop {
                     tokio::select! {
                         _ = pinged.closed() => return,
@@ -1502,7 +1742,7 @@ fn watch_liveness(
                     tokio::select! {
                         _ = conn.closed() => return,
                         _ = heard.notified() => {}
-                        _ = tokio::time::sleep(idle) => {
+                        _ = tokio::time::sleep(lease) => {
                             close(&conn, 2, b"idle");
                             return;
                         }
@@ -1511,35 +1751,6 @@ fn watch_liveness(
             });
         }
     }
-}
-
-/// Await a reliable delivery for as long as it takes. A warning every
-/// `interval` tells that the publisher waits for its subscribers.
-async fn without_deadline<F: std::future::Future>(
-    delivery: F,
-    key: &str,
-    interval: Duration,
-) -> F::Output {
-    tokio::pin!(delivery);
-    let started = tokio::time::Instant::now();
-    loop {
-        match tokio::time::timeout(interval, &mut delivery).await {
-            Ok(output) => return output,
-            Err(_) => log::warn!(
-                "Reliable sample on {key} waits for its subscribers since {:.1}s",
-                started.elapsed().as_secs_f64()
-            ),
-        }
-    }
-}
-
-/// Whether the peer closed `conn` on purpose, as a node does that shuts down,
-/// rather than the connection failing.
-fn left(conn: &quinn::Connection) -> bool {
-    matches!(
-        conn.close_reason(),
-        Some(quinn::ConnectionError::ApplicationClosed(close)) if close.error_code == 0u32.into()
-    )
 }
 
 #[derive(Debug)]
@@ -1553,12 +1764,7 @@ pub struct QuicSubscriber<T: Sendable> {
 impl<T: Sendable> Drop for QuicSubscriber<T> {
     fn drop(&mut self) {
         self.stop.cancel();
-        let inner = &self.node.inner;
-        inner.undeclare(&self.reader);
-        let mut state = inner.state.lock().unwrap();
-        if let Some(sinks) = state.sinks.get_mut(&self.hash) {
-            sinks.retain(|sink| sink.id != self.reader);
-        }
+        self.node.inner.remove_reader(&self.reader, self.hash);
     }
 }
 
@@ -1608,6 +1814,7 @@ impl<T: Sendable> QuicSubscriber<T> {
         let stop = node.shutdown.child_token();
         let quit = stop.clone();
         let counters = Arc::clone(&inner.counters);
+        let (node_inner, task_reader) = (Arc::clone(inner), reader.clone());
         tokio::spawn(async move {
             let mut seen = HashMap::new();
             let mut scratch = AlignedVec::new();
@@ -1629,16 +1836,24 @@ impl<T: Sendable> QuicSubscriber<T> {
                         if let Ok(false) = result {
                             bump(&counters.stale);
                         }
+                        // Closed while the sample waited for room: served,
+                        // unless the node fails.
+                        let ended = quit.is_cancelled() || tx.is_closed();
                         if let Some(ack) = ack {
-                            let _ = ack.send(result.is_ok());
+                            let _ = ack.send(result.is_ok() || ended && !node_inner.failing());
                         }
                         if let Err(error) = result {
-                            log::warn!("Peer sample rejected: {error}");
+                            if !ended {
+                                log::warn!("Peer sample rejected: {error}");
+                            }
                             break;
                         }
                     }
                 }
             }
+            // An ended subscriber is withdrawn, so peers stop counting it and
+            // stop waiting for it.
+            node_inner.remove_reader(&task_reader, hash);
         });
         Ok(Self {
             node,
@@ -1672,7 +1887,8 @@ mod liveness_tests {
         quinn::Connection,
         quinn::Connection,
     ) {
-        let (server, client) = quic_configs(false, None).unwrap();
+        let (server, client) =
+            quic_configs(false, None, mt_sea::Timing::default().peer_lease()).unwrap();
         let endpoint = |server: Option<quinn::ServerConfig>| {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
             let runtime = quinn::default_runtime().unwrap();
@@ -1694,11 +1910,14 @@ mod liveness_tests {
         let (_listener, _dialer, conn, _accepted) = connection().await;
         let heard = Arc::new(tokio::sync::Notify::new());
         let (control, mut sent) = mpsc::unbounded_channel();
+        // Short, so the test is quick.
+        let lease = Duration::from_millis(600);
         watch_liveness(
             conn.clone(),
             mt_sea::presence::Relation::Remote,
             control,
             Arc::clone(&heard),
+            lease,
         );
         // The peer answers every ping, as a live remote peer does.
         let answering = tokio::spawn(async move {
@@ -1706,14 +1925,15 @@ mod liveness_tests {
                 heard.notify_one();
             }
         });
-        let idle = idle_timeout();
         assert!(
-            tokio::time::timeout(idle * 2, conn.closed()).await.is_err(),
+            tokio::time::timeout(lease * 2, conn.closed())
+                .await
+                .is_err(),
             "a pinging peer stays connected"
         );
         answering.abort();
-        tokio::time::timeout(idle * 2, conn.closed())
+        tokio::time::timeout(lease * 2, conn.closed())
             .await
-            .expect("a silent peer is closed after the idle timeout");
+            .expect("a silent peer is closed after the lease");
     }
 }

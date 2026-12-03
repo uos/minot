@@ -1,0 +1,16 @@
+[package]
+name = "minot_netsim"
+description = "Runs Minot nodes over emulated network links and compares the transports."
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mt_pubsub = { workspace = true, features = ["zenoh-defaults"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-std", "io-util", "time", "sync"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+env_logger.workspace = true
