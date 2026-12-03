@@ -254,13 +254,19 @@ pub fn in_netns(test: &str, body: impl FnOnce()) {
         return;
     }
     let exe = std::env::current_exe().expect("test binary path");
-    let status = Command::new("unshare")
+    let output = Command::new("unshare")
         .args(["--user", "--map-root-user", "--net", "--"])
         .arg(exe)
         .args([test, "--exact", "--nocapture", "--test-threads", "1"])
         .env(INSIDE, "1")
-        .status()
+        .stdin(Stdio::null())
+        .output()
         .expect("unshare from util-linux must be installed");
+    // The test harness captures what goes through `print!`, so the facts and
+    // the node logs show only for a failed test or with `--nocapture`.
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    print!("{}", String::from_utf8_lossy(&output.stderr));
+    let status = output.status;
     assert!(
         status.success(),
         "{test} failed inside its network namespace ({status}). If unshare itself \

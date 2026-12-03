@@ -840,7 +840,13 @@ impl Inner {
                 _ => None,
             }
         };
-        if let Some(peer) = lost {
+        // A peer that closed this connection as a duplicate keeps another one
+        // to this node, which registers once its handshake here is done.
+        let superseded = matches!(
+            conn.close_reason(),
+            Some(quinn::ConnectionError::ApplicationClosed(close)) if &close.reason[..] == b"duplicate"
+        );
+        if let Some(peer) = lost.filter(|_| !superseded) {
             log::debug!("QUIC peer {remote:016x} lost: {:?}", conn.close_reason());
             // A peer that leaves without a departure crashed. A subscriber of
             // it that expects reliable delivery fails this node's Reliable

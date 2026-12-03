@@ -100,7 +100,10 @@ pub(crate) fn coordinator_port_from_env() -> Option<u16> {
 /// opening its client session. It preserves local-only configuration.
 pub fn local_router_is_running() -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], coordinator_port()));
-    TcpStream::connect_timeout(&address, Duration::from_millis(100)).is_ok()
+    // A socket whose local port is the coordinator port connects to itself,
+    // with nothing listening.
+    TcpStream::connect_timeout(&address, Duration::from_millis(100))
+        .is_ok_and(|stream| stream.local_addr().ok() != Some(address))
 }
 
 pub fn zenoh_config(role: NetworkRole) -> zenoh::Config {

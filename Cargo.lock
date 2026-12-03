@@ -3800,7 +3800,7 @@ dependencies = [
 
 [[package]]
 name = "minot"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "bytesize",
@@ -3834,7 +3834,7 @@ dependencies = [
 
 [[package]]
 name = "minot_netsim"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "mt_action"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "log",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "mt_bagread"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "camino",
@@ -3985,7 +3985,7 @@ dependencies = [
 
 [[package]]
 name = "mt_coord"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "fs2",
@@ -3999,7 +3999,7 @@ dependencies = [
 
 [[package]]
 name = "mt_dataset"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4042,7 +4042,7 @@ dependencies = [
 
 [[package]]
 name = "mt_flow"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "mt_log"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "env_filter 2.0.0",
  "env_logger",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "mt_mtc"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "mt_net"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "image",
@@ -4093,7 +4093,7 @@ dependencies = [
 
 [[package]]
 name = "mt_pubsub"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "mt_rat"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "log",
@@ -4134,7 +4134,7 @@ dependencies = [
 
 [[package]]
 name = "mt_scope"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "mt_sea"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4166,7 +4166,7 @@ dependencies = [
 
 [[package]]
 name = "mt_service"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "log",
@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "mt_wind"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "anyhow",
  "async-trait",

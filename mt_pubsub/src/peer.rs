@@ -879,6 +879,7 @@ impl<T: Sendable> PeerPublisher<T> {
                 .payload(bytes.clone())
                 .congestion_control(zenoh::qos::CongestionControl::Drop)
                 .timeout(state.node.timeout)
+                .callback(|_| {})
                 .await;
             if let Err(error) = sent {
                 log::debug!("Sample for BestEffort reader {reader} not sent: {error}");
@@ -925,7 +926,9 @@ impl<T: Sendable> PeerPublisher<T> {
         let links_before = links.lost();
         let mut queries = Vec::with_capacity(selectors.len());
         for selector in selectors {
-            let replies = state
+            // Replies that come after the last expected one go nowhere.
+            let (reply, replies) = tokio::sync::mpsc::unbounded_channel();
+            state
                 .node
                 .session
                 .get(selector)
@@ -933,13 +936,16 @@ impl<T: Sendable> PeerPublisher<T> {
                 .target(QueryTarget::All)
                 .consolidation(ConsolidationMode::None)
                 .timeout(NO_DEADLINE)
+                .callback(move |answer| {
+                    let _ = reply.send(answer);
+                })
                 .await
                 .map_err(ze)?;
             queries.push(replies);
         }
         let collect = async {
             let mut acknowledged = HashSet::new();
-            'queries: for replies in &queries {
+            'queries: for replies in &mut queries {
                 while !expected.is_subset(&acknowledged) {
                     let lost = links.changed.notified();
                     tokio::pin!(lost);
@@ -952,8 +958,8 @@ impl<T: Sendable> PeerPublisher<T> {
                         break 'queries;
                     }
                     tokio::select! {
-                        reply = replies.recv_async() => {
-                            let Ok(reply) = reply else { break };
+                        reply = replies.recv() => {
+                            let Some(reply) = reply else { break };
                             match reply.result() {
                                 Ok(sample) => {
                                     acknowledged.insert(sample.key_expr().to_string());
@@ -1147,13 +1153,17 @@ impl<T: Sendable> PeerSubscriber<T> {
                                 let sender = snapshot_tx.clone();
                                 let stop = quit.clone();
                                 tokio::spawn(async move {
-                                    let Ok(replies) = session.get(cache_key).target(QueryTarget::All)
-                                        .consolidation(ConsolidationMode::None).timeout(cache_timeout).await else { return; };
+                                    // Replies after the subscriber stopped go nowhere.
+                                    let (reply, mut replies) = tokio::sync::mpsc::unbounded_channel();
+                                    let asked = session.get(cache_key).target(QueryTarget::All)
+                                        .consolidation(ConsolidationMode::None).timeout(cache_timeout)
+                                        .callback(move |answer| { let _ = reply.send(answer); }).await;
+                                    if asked.is_err() { return; }
                                     loop {
                                         tokio::select! {
                                             _ = stop.cancelled() => break,
-                                            result = replies.recv_async() => {
-                                                let Ok(reply) = result else { break; };
+                                            result = replies.recv() => {
+                                                let Some(reply) = result else { break; };
                                                 if let Ok(sample) = reply.result() {
                                                     tokio::select! {
                                                         _ = stop.cancelled() => break,
