@@ -167,8 +167,9 @@ fn unassigned_port() -> u16 {
 fn concurrent_startup(swarm: bool) {
     let address = std::net::SocketAddr::from(([127, 0, 0, 1], unassigned_port()));
     let count = if swarm { SWARM } else { 8 };
+    let kind = if swarm { "swarm" } else { "peers" };
     let directory =
-        std::env::temp_dir().join(format!("minot-peer-startup-{}-{count}", std::process::id()));
+        std::env::temp_dir().join(format!("minot-peer-startup-{}-{kind}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let mut workers = Workers(vec![]);
     for index in 0..count {
