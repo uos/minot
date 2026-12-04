@@ -147,9 +147,25 @@ fn simultaneous_swarm_startup_with_two_nodes_per_process() {
     concurrent_startup(true);
 }
 
+/// A free port below the range the system assigns on its own, so no process
+/// of this test gets it before the one meant to listen on it.
+fn unassigned_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let port = 20_000 + (random % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+        {
+            return port;
+        }
+    }
+}
+
 fn concurrent_startup(swarm: bool) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], unassigned_port()));
     let count = if swarm { SWARM } else { 8 };
     let directory =
         std::env::temp_dir().join(format!("minot-peer-startup-{}-{count}", std::process::id()));
@@ -175,7 +191,6 @@ fn concurrent_startup(swarm: bool) {
         }
         workers.0.push(command.spawn().unwrap());
     }
-    drop(listener);
     std::fs::write(directory.join("start"), b"start").unwrap();
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {

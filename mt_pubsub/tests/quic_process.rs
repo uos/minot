@@ -1,6 +1,4 @@
 //! Reliable delivery to a subscriber in another process on this machine.
-//! The test has a binary of its own. Nodes of other tests listen on ports
-//! the system picks, and one of them can take the port this test picked.
 #![cfg(unix)]
 use mt_pubsub::{Node, NodeConfig, PeerTransport, Qos};
 use std::{
@@ -13,7 +11,7 @@ const TOPIC: &str = "/process/reliable";
 /// The subscriber process, a reliable node. It reads until it is killed.
 #[test]
 fn reliable_reader_worker() {
-    let Ok(endpoint) = std::env::var("MINOT_TEST_READER_ENDPOINT") else {
+    let Ok(endpoint) = std::env::var("MINOT_TEST_WRITER_ENDPOINT") else {
         return;
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -27,8 +25,7 @@ fn reliable_reader_worker() {
                 .peer_transport(PeerTransport::Quic)
                 .mode(Qos::Reliable)
                 .local_only(true)
-                .listen_endpoint(endpoint)
-                .peer_endpoints(vec![]),
+                .peer_endpoints(vec![endpoint]),
         )
         .await
         .unwrap();
@@ -40,6 +37,14 @@ fn reliable_reader_worker() {
             println!("received {message}");
         }
     });
+}
+
+fn in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|cause| cause.kind() == std::io::ErrorKind::AddrInUse)
+    })
 }
 
 struct Worker(Child);
@@ -60,28 +65,37 @@ fn signal(child: &Child, name: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_paused_reader_process_is_waited_for_and_a_killed_one_ends_the_writer() {
-    let endpoint = {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        format!("quic/{}", socket.local_addr().unwrap())
+    // The writer listens. Another process can take the port between picking
+    // and binding it, and the writer then takes another.
+    let (writer, endpoint) = loop {
+        let endpoint = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            format!("quic/{}", socket.local_addr().unwrap())
+        };
+        let created = Node::create(
+            NodeConfig::new("process_writer")
+                .peer_transport(PeerTransport::Quic)
+                .mode(Qos::BestEffort)
+                .local_only(true)
+                .listen_endpoint(endpoint.clone())
+                .peer_endpoints(vec![]),
+        )
+        .await;
+        match created {
+            Ok(writer) => break (writer, endpoint),
+            Err(error) if in_use(&error) => continue,
+            Err(error) => panic!("{error:#}"),
+        }
     };
     let mut worker = Worker(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "reliable_reader_worker", "--nocapture"])
-            .env("MINOT_TEST_READER_ENDPOINT", &endpoint)
+            .env("MINOT_TEST_WRITER_ENDPOINT", &endpoint)
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .spawn()
             .unwrap(),
     );
-    let writer = Node::create(
-        NodeConfig::new("process_writer")
-            .peer_transport(PeerTransport::Quic)
-            .mode(Qos::BestEffort)
-            .local_only(true)
-            .peer_endpoints(vec![endpoint]),
-    )
-    .await
-    .unwrap();
     let publisher = writer
         .create_publisher::<String>(TOPIC.into(), Qos::Reliable)
         .await

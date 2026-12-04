@@ -1,9 +1,19 @@
 use mt_pubsub::{Node, NodeConfig, Qos};
-use std::{net::TcpListener, time::Duration};
+use std::time::Duration;
 
+/// A free endpoint below the range the system assigns on its own, so no node
+/// gets it before the one meant to listen on it.
 fn free_endpoint() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    format!("tcp/{}", listener.local_addr().unwrap())
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let port = 20_000 + (random % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return format!("tcp/127.0.0.1:{port}");
+        }
+    }
 }
 async fn receive<T: mt_sea::Sendable>(subscriber: &mut mt_pubsub::Subscriber<T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), subscriber.next())

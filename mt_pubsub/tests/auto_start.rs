@@ -52,15 +52,26 @@ impl Drop for Workers {
     }
 }
 
+/// A free port below the range the system assigns on its own, so no process
+/// of this test gets it before the one meant to listen on it.
+fn unassigned_port() -> u16 {
+    use std::hash::{BuildHasher, Hasher};
+    loop {
+        let random = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let port = 20_000 + (random % 12_000) as u16;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+        {
+            return port;
+        }
+    }
+}
+
 #[test]
 fn simultaneous_auto_start_on_independent_ports() {
-    let ports: Vec<_> = (0..2)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let addresses: Vec<_> = ports
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect();
+    let addresses: Vec<u16> = (0..2).map(|_| unassigned_port()).collect();
     let directory = std::env::temp_dir().join(format!("minot-auto-start-{}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
     let mut workers = Workers(vec![]);
@@ -79,7 +90,6 @@ fn simultaneous_auto_start_on_independent_ports() {
             workers.0.push(child);
         }
     }
-    drop(ports);
     std::fs::write(directory.join("start"), b"start").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let mut ready = false;
