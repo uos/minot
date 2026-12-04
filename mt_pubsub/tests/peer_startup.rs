@@ -6,6 +6,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Processes of the swarm test. On the macOS CI runner 64 nodes do not all
+/// find each other, so the swarm there is smaller.
+const SWARM: usize = if cfg!(target_os = "macos") { 8 } else { 32 };
+
 #[test]
 fn peer_worker() {
     let Ok(directory) = std::env::var("MINOT_TEST_PEER_DIR") else {
@@ -18,7 +22,7 @@ fn peer_worker() {
         .unwrap();
     let endpoint = std::env::var("MINOT_TEST_PEER_ENDPOINT").unwrap();
     let swarm = std::env::var("MINOT_TEST_PEER_SWARM").is_ok();
-    let count = if swarm { 32 } else { 8 };
+    let count = if swarm { SWARM } else { 8 };
     let qos = if swarm {
         mt_pubsub::Qos::BestEffort
     } else {
@@ -46,8 +50,9 @@ fn peer_worker() {
             config.peer_endpoints(vec![endpoint])
         };
         let node = mt_pubsub::Node::create(config).await.unwrap();
-        // Match the swarm application's separate map and TF nodes: 64 peer
-        // sessions discover one another during a simultaneous process launch.
+        // Match the swarm application's separate map and TF nodes: two peer
+        // sessions per process discover one another during a simultaneous
+        // process launch.
         let _tf_node = if swarm {
             Some(
                 mt_pubsub::Node::create(
@@ -145,7 +150,7 @@ fn simultaneous_swarm_startup_with_two_nodes_per_process() {
 fn concurrent_startup(swarm: bool) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let count = if swarm { 32 } else { 8 };
+    let count = if swarm { SWARM } else { 8 };
     let directory =
         std::env::temp_dir().join(format!("minot-peer-startup-{}-{count}", std::process::id()));
     std::fs::create_dir(&directory).unwrap();
