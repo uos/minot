@@ -1,7 +1,7 @@
 settings {
   time_display = relative
   completion_cache_ttl = 10min
-  registry_timeout = 4s
+  registry_timeout = 20s
 }
 
 compression {

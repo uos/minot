@@ -29,11 +29,16 @@ pub enum RegistryDownloadMode {
     Streaming,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeDisplay {
-    #[default]
     Relative,
     Absolute,
+}
+
+impl Default for TimeDisplay {
+    fn default() -> Self {
+        embedded_defaults().settings.time_display
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,36 +51,46 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self {
-            time_display: TimeDisplay::Relative,
-            default_registry: None,
-            completion_cache_ttl_secs: 600,
-            registry_timeout_secs: 10,
-        }
+        embedded_defaults().settings.clone()
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub enum ConfigPointcloudMode {
     Off,
-    #[default]
     Lossy,
     Lossless,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+impl Default for ConfigPointcloudMode {
+    fn default() -> Self {
+        embedded_defaults().compression.pointcloud_mode
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum ConfigMcapCompression {
     None,
-    #[default]
     Zstd,
     Lz4,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+impl Default for ConfigMcapCompression {
+    fn default() -> Self {
+        embedded_defaults().compression.packed_mcap_compression
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub enum ConfigArchiveCompression {
-    #[default]
     None,
     Gzip,
+}
+
+impl Default for ConfigArchiveCompression {
+    fn default() -> Self {
+        embedded_defaults().compression.packed_archive_compression
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -89,13 +104,7 @@ pub struct CompressionConfig {
 
 impl Default for CompressionConfig {
     fn default() -> Self {
-        Self {
-            pointcloud_mode: ConfigPointcloudMode::Lossy,
-            pointcloud_accuracy_mm: 1.0,
-            packed_mcap_compression: ConfigMcapCompression::Zstd,
-            packed_archive_compression: ConfigArchiveCompression::None,
-            unpacked_mcap_compression: ConfigMcapCompression::Lz4,
-        }
+        embedded_defaults().compression
     }
 }
 
@@ -248,10 +257,19 @@ pub fn load_registries() -> Result<RegistryFile> {
         content
     };
 
+    parse_config(&user_content)
+        .with_context(|| format!("failed to load config at {}", path.display()))
+}
+
+fn embedded_defaults() -> &'static RegistryFile {
+    static DEFAULTS: OnceLock<RegistryFile> = OnceLock::new();
+    DEFAULTS.get_or_init(|| parse_config("").expect("embedded default config must be valid"))
+}
+
+fn parse_config(user_content: &str) -> Result<RegistryFile> {
     let default_ast = ratslang::compile_code(DEFAULT_CONFIG)
         .context("failed to compile embedded default config")?;
-    let user_ast = ratslang::compile_code(&user_content)
-        .with_context(|| format!("failed to parse config at {}", path.display()))?;
+    let user_ast = ratslang::compile_code(user_content).context("failed to parse config")?;
 
     let mut default_vars = default_ast.vars;
     default_vars = default_vars.with_drop_warning(false);
@@ -563,4 +581,25 @@ pub fn remove_local_state(all: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_timeout_comes_from_embedded_config_and_allows_overrides() {
+        let first_run = parse_config(&generate_initial_config()).unwrap();
+        let fallback = parse_config("").unwrap();
+        assert_eq!(
+            first_run.settings.registry_timeout_secs,
+            fallback.settings.registry_timeout_secs,
+        );
+        assert_eq!(
+            Settings::default().registry_timeout_secs,
+            first_run.settings.registry_timeout_secs,
+        );
+        let configured = parse_config("settings.registry_timeout = 37s").unwrap();
+        assert_eq!(configured.settings.registry_timeout_secs, 37);
+    }
 }
